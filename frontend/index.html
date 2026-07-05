@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+
+<html lang="he" dir="rtl">
+
+<head>
+
+  <meta charset="UTF-8" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+  <title>חידוש ספרות קודש</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+
+  <link href="https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@400;500;700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
+
+</head>
+
+<body>
+
+  <header class="top-bar">
+
+    <h1>חידוש ספרות קודש</h1>
+
+    <div class="file-controls">
+
+      <button type="button" class="file-btn" id="docx-pick-btn">קובץ Word</button>
+        <input type="file" id="docx-input" accept=".docx" hidden />
+
+      <label class="file-btn file-btn-primary">
+
+        קובץ ציטוטים — Excel מומלץ (.xlsx)
+
+        <input type="file" id="quotes-input" accept=".xlsx,.xls,.csv" hidden />
+
+      </label>
+
+      <button id="save-btn" class="btn btn-gold save-btn-top" disabled>שמור מסמך</button>
+
+      <button id="download-btn" class="btn btn-secondary" disabled>הורד Word</button>
+
+      <button id="undo-btn" class="btn btn-secondary" disabled title="Ctrl+Z">בטל (Ctrl+Z)</button>
+
+    </div>
+
+    <div id="status-bar" class="status-bar">לחצי «קובץ Word» לבחירת המסמך (מומלץ — לשמירה ישירה לקובץ המקורי) וקובץ ציטוטים Excel</div>
+
+  </header>
+
+
+
+  <main class="workspace" id="workspace">
+
+    <section class="panel panel-doc" id="doc-panel">
+
+      <h2 class="panel-title">המסמך <span class="panel-subtitle">— עריכה ישירה</span></h2>
+
+      <div class="doc-wrapper">
+
+        <div id="doc-content" class="doc-content">
+
+          <p class="placeholder">בחרי את שני הקבצים למעלה — המסמך יוצג כאן</p>
+
+        </div>
+
+      </div>
+
+    </section>
+
+
+
+    <div class="panel-divider"></div>
+
+
+
+    <section class="panel panel-quotes" id="quotes-panel">
+
+      <h2 class="panel-title">טבלת ציטוטים</h2>
+
+      <input type="search" id="search-input" class="search-input" placeholder="חיפוש בטבלה..." disabled />
+
+      <div id="quotes-list" class="quotes-list">
+
+        <p class="placeholder">בחרי את שני הקבצים למעלה — הציטוטים יוצגו כאן</p>
+
+      </div>
+
+    </section>
+
+  </main>
+
+
+
+  <footer class="save-bar" id="save-bar">
+
+    <span id="dirty-hint" class="dirty-hint hidden">יש שינויים שלא נשמרו</span>
+
+    <button id="save-btn-sticky" class="btn btn-gold btn-save-prominent" disabled>שמור מסמך</button>
+
+  </footer>
+
+
+
+  <div id="toast" class="toast hidden"></div>
+
+
+
+  <script src="/static/app.js?v=14"></script>
+
+</body>
+
+</html>
+
+
