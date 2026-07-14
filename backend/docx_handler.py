@@ -116,23 +116,33 @@ class DocxHandler:
             return self._locate_cache[plain_text]
 
         matches: list[MatchLocation] = []
+        plain_stripped = (plain_text or "").strip()
         for display in self.get_paragraphs():
             text = display.text
             if not text:
                 continue
-            for start, end in self._search_in_text(text, plain_text):
+            positions = self._search_in_text(text, plain_text)
+            for start, end in positions:
+                exp_start, exp_end = expand_replacement_span(
+                    text, start, end, plain_text
+                )
+                exp_start, exp_end = self._adjust_match_span(text, exp_start, exp_end)
                 matches.append(
                     MatchLocation(
                         paragraph_index=display.index,
-                        start=start,
-                        end=end,
-                        matched_text=text[start:end],
+                        start=exp_start,
+                        end=exp_end,
+                        matched_text=text[exp_start:exp_end],
                         source=display.source,
                         ref_index=display.ref_index,
                         table_index=display.table_index,
                         row_index=display.row_index,
                     )
                 )
+            # אם מצאנו את הציטוט המלא בפסקה — אין צורך לסרוק את כל המסמך לריחוף
+            if matches and plain_stripped and plain_stripped in text:
+                break
+
         self._locate_cache[plain_text] = matches
         return matches
 

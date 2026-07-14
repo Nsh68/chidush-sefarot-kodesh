@@ -143,6 +143,13 @@ def _quotes_from_rows(rows: list[list]) -> list[Quote]:
         vocal = _cell_value(row[col_vocal]) if col_vocal < len(row) else ""
         if not plain and not vocal:
             continue
+        # דילוג על שורת כותרת/הסבר בטבלה (לא ציטוט אמיתי)
+        if (
+            plain.startswith("א.")
+            and "ציטוט" in plain
+            and ("מקורי" in plain or "מסמך" in plain)
+        ):
+            continue
         source = ""
         if col_source is not None and col_source < len(row):
             source = _cell_value(row[col_source])

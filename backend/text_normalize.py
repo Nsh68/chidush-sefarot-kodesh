@@ -123,25 +123,100 @@ def _map_hebrew_span_to_original(
     return index_map[h_start], index_map[h_end - 1] + 1
 
 
+def _build_normalized_index_map(text: str) -> tuple[str, list[int]]:
+    """בונה מחרוזת מנורמלת + מפת אינדקסים למקור — לחיפוש מהיר O(n)."""
+    if not text:
+        return "", []
+    text = unicodedata.normalize("NFC", text)
+    chars: list[str] = []
+    indices: list[int] = []
+    prev_space = False
+    for i, ch in enumerate(text):
+        if INVISIBLE_RE.match(ch) or NIQQUD_RE.match(ch):
+            continue
+        if ch in "\u00a0\t\r\n\f\v ":
+            if chars and not prev_space:
+                chars.append(" ")
+                indices.append(i)
+                prev_space = True
+            continue
+        mapped = (
+            ch.replace("\u2013", "-")
+            .replace("\u2014", "-")
+            .replace("\u201c", '"')
+            .replace("\u201d", '"')
+            .replace("\u05F3", "'")
+            .replace("\u05F4", '"')
+            .replace("״", '"')
+            .replace("׳", "'")
+            .replace("…", ".")
+        )
+        chars.append(mapped)
+        indices.append(i)
+        prev_space = False
+
+    # trim spaces
+    while chars and chars[0] == " ":
+        chars.pop(0)
+        indices.pop(0)
+    while chars and chars[-1] == " ":
+        chars.pop()
+        indices.pop()
+    return "".join(chars), indices
+
+
 def find_all_normalized_positions(haystack: str, needle: str) -> list[tuple[int, int]]:
+    """חיפוש מנורמל מהיר — בלי לולאת O(n×window) עם normalize על כל חלון."""
     norm_needle = normalize_for_match(needle)
     if not norm_needle or len(norm_needle) < 4:
         return []
 
     if needle in haystack:
-        idx = haystack.find(needle)
-        return [(idx, idx + len(needle))]
+        results = []
+        pos = 0
+        while True:
+            idx = haystack.find(needle, pos)
+            if idx < 0:
+                break
+            results.append((idx, idx + len(needle)))
+            pos = idx + 1
+        return results
+
+    hay_norm, hay_map = _build_normalized_index_map(haystack)
+    if not hay_norm or not hay_map or norm_needle not in hay_norm:
+        # נסיון שני: אותיות עבריות בלבד
+        return _find_via_hebrew_letters(haystack, needle)
 
     results: list[tuple[int, int]] = []
-    n = len(haystack)
-    needle_len = len(norm_needle)
-    for start in range(n):
-        min_end = start + max(4, needle_len - 4)
-        max_end = min(n + 1, start + needle_len + 30)
-        for end in range(min_end, max_end):
-            if normalize_for_match(haystack[start:end]) == norm_needle:
-                results.append((start, end))
-                break
+    start = 0
+    nlen = len(norm_needle)
+    while True:
+        idx = hay_norm.find(norm_needle, start)
+        if idx < 0:
+            break
+        orig_start = hay_map[idx]
+        orig_end = hay_map[idx + nlen - 1] + 1
+        results.append((orig_start, orig_end))
+        start = idx + 1
+    return results
+
+
+def _find_via_hebrew_letters(haystack: str, needle: str) -> list[tuple[int, int]]:
+    h_hay, hay_map = _build_hebrew_index_map(haystack)
+    h_needle = hebrew_letters_only(needle)
+    if len(h_needle) < 4 or not h_hay or h_needle not in h_hay:
+        return []
+    results: list[tuple[int, int]] = []
+    start = 0
+    nlen = len(h_needle)
+    while True:
+        idx = h_hay.find(h_needle, start)
+        if idx < 0:
+            break
+        span = _map_hebrew_span_to_original(haystack, idx, idx + nlen, hay_map)
+        if span:
+            results.append(span)
+        start = idx + 1
     return results
 
 
@@ -160,38 +235,45 @@ def find_longest_hebrew_substring_positions(
         return [], ""
 
     effective_min = min(min_len, len(h_needle))
-    best_len = 0
-    best_positions: list[tuple[int, int]] = []
-    best_sub = ""
+    # נסה קודם את המחרוזת המלאה, אחר כך חצאים/שלישים — בלי לולאה על כל אורך
+    candidates: list[str] = [h_needle]
+    for frac in (0.9, 0.8, 0.7, 0.6):
+        cut = max(effective_min, int(len(h_needle) * frac))
+        if cut < len(h_needle):
+            candidates.append(h_needle[:cut])
+            candidates.append(h_needle[-cut:])
+    # כמה חלונות מאמצע — מוגבל מאוד
+    if len(h_needle) > 24:
+        mid = len(h_needle) // 2
+        win = max(effective_min, len(h_needle) // 2)
+        candidates.append(h_needle[max(0, mid - win // 2) : mid + win // 2])
 
-    for length in range(len(h_needle), effective_min - 1, -1):
-        step = 1 if length <= 20 else max(1, length // 10)
-        for i in range(0, len(h_needle) - length + 1, step):
-            sub = h_needle[i : i + length]
-            positions: list[tuple[int, int]] = []
-            start = 0
-            while True:
-                idx = h_hay.find(sub, start)
-                if idx == -1:
-                    break
-                span = _map_hebrew_span_to_original(
-                    haystack, idx, idx + length, hay_map
-                )
-                if span:
-                    positions.append(span)
-                start = idx + 1
-            if not positions:
-                continue
-            if length > best_len:
-                best_len = length
-                best_positions = positions
-                best_sub = sub
-            elif length == best_len:
-                best_positions.extend(positions)
-        if best_positions:
-            break
+    seen: set[str] = set()
+    for sub in candidates:
+        if len(sub) < effective_min or sub in seen:
+            continue
+        seen.add(sub)
+        idx = h_hay.find(sub)
+        if idx < 0:
+            continue
+        positions: list[tuple[int, int]] = []
+        start = 0
+        while True:
+            idx = h_hay.find(sub, start)
+            if idx == -1:
+                break
+            span = _map_hebrew_span_to_original(
+                haystack, idx, idx + len(sub), hay_map
+            )
+            if span:
+                positions.append(span)
+            start = idx + 1
+            if len(positions) >= 8:
+                break
+        if positions:
+            return positions, sub
 
-    return best_positions, best_sub
+    return [], ""
 
 
 def _strip_wrapping_quotes(text: str) -> str:
@@ -202,39 +284,44 @@ def _strip_wrapping_quotes(text: str) -> str:
 
 
 def find_fuzzy_hebrew_positions(haystack: str, needle: str) -> list[tuple[int, int]]:
-    """התאמה גמישה לטקסט OCR — אותיות עבריות בסדר, גם עם פערים קטנים."""
+    """התאמה גמישה קלה — בלי לולאת O(n²) הישנה."""
     h_hay, hay_map = _build_hebrew_index_map(haystack)
     h_needle = hebrew_letters_only(needle)
-    if len(h_needle) < 8 or not h_hay or not hay_map:
+    if len(h_needle) < 10 or not h_hay or not hay_map:
         return []
 
-    needle_len = len(h_needle)
-    min_match = max(8, int(needle_len * 0.65))
-    best_span: tuple[int, int] | None = None
-    best_score = 0
-
-    for win_start in range(len(h_hay)):
-        max_win = min(needle_len + 20, len(h_hay) - win_start)
-        for win_len in range(min_match, max_win + 1):
-            window = h_hay[win_start : win_start + win_len]
-            matched = 0
-            wi = 0
-            for ch in h_needle:
-                pos = window.find(ch, wi)
-                if pos == -1:
+    # חפש את 12 האותיות הראשונות / האחרונות בלבד
+    for piece in (h_needle[:12], h_needle[-12:], h_needle[:16], h_needle[-16:]):
+        if len(piece) < 8:
+            continue
+        idx = h_hay.find(piece)
+        if idx < 0:
+            continue
+        # הרחב קדימה ככל שמתאים
+        matched = len(piece)
+        hi = idx + len(piece)
+        ni = len(piece) if piece == h_needle[: len(piece)] else -1
+        if piece == h_needle[: len(piece)]:
+            for ch in h_needle[len(piece) :]:
+                if hi >= len(h_hay):
                     break
+                # חפש את האות בחלון קטן קדימה
+                pos = h_hay.find(ch, hi, min(len(h_hay), hi + 3))
+                if pos < 0:
+                    break
+                hi = pos + 1
                 matched += 1
-                wi = pos + 1
-            if matched < min_match or matched <= best_score:
-                continue
+            if matched >= max(8, int(len(h_needle) * 0.55)):
+                span = _map_hebrew_span_to_original(haystack, idx, hi, hay_map)
+                if span:
+                    return [span]
+        else:
             span = _map_hebrew_span_to_original(
-                haystack, win_start, win_start + win_len, hay_map
+                haystack, idx, idx + len(piece), hay_map
             )
             if span:
-                best_score = matched
-                best_span = span
-
-    return [best_span] if best_span else []
+                return [span]
+    return []
 
 
 def _collect_best_variant_matches(
@@ -243,7 +330,8 @@ def _collect_best_variant_matches(
     best_positions: list[tuple[int, int]] = []
     best_variant = ""
     best_score = 0
-    for variant in variants:
+    # מגבילים מספר וריאציות לבדיקה
+    for variant in variants[:20]:
         positions = find_all_normalized_positions(haystack, variant)
         if not positions:
             continue
@@ -256,22 +344,37 @@ def _collect_best_variant_matches(
 
 
 def find_best_positions(haystack: str, plain_text: str) -> tuple[list[tuple[int, int]], str]:
-    """מחפש את הקטע הארוך ביותר מטקסט הטבלה שמופיע במסמך."""
+    """מחפש קודם התאמה מלאה של הציטוט, ורק אח״כ וריאציות חלקיות."""
     plain_text = _strip_wrapping_quotes(plain_text)
+    if not plain_text or not haystack:
+        return [], plain_text
 
+    # 1) הציטוט המלא
+    full = find_all_normalized_positions(haystack, plain_text)
+    if full:
+        return full, plain_text
+
+    h_full = hebrew_letters_only(plain_text)
+    if len(h_full) >= 8:
+        h_positions, h_variant = find_longest_hebrew_substring_positions(
+            haystack, plain_text, min_len=max(8, int(len(h_full) * 0.85))
+        )
+        if h_positions and len(hebrew_letters_only(h_variant or "")) >= int(
+            len(h_full) * 0.85
+        ):
+            return h_positions, plain_text
+
+    # 2) וריאציות מהירות בלבד (בלי slow המייצר עשרות חלונות)
     positions, variant, _ = _collect_best_variant_matches(
         haystack, _fast_variants(plain_text)
     )
     if positions:
         return positions, variant
 
-    positions, variant, _ = _collect_best_variant_matches(
-        haystack, _slow_variants(plain_text)
+    # 3) עברי חלקי + fuzzy קל
+    h_positions, h_variant = find_longest_hebrew_substring_positions(
+        haystack, plain_text, min_len=8
     )
-    if positions:
-        return positions, variant
-
-    h_positions, h_variant = find_longest_hebrew_substring_positions(haystack, plain_text)
     if h_positions:
         return h_positions, h_variant or plain_text
 

@@ -158,6 +158,7 @@ def locate_quote(req: LocateRequest):
         "quote_id": quote.id,
         "found": len(matches) > 0,
         "total_matches": len(matches),
+        "plain_text": quote.plain_text,
         "matches": [
             {
                 "paragraph_index": m.paragraph_index,
@@ -167,6 +168,16 @@ def locate_quote(req: LocateRequest):
             }
             for m in matches
         ],
+        "proposal": (
+            {
+                "paragraph_index": matches[0].paragraph_index,
+                "start": matches[0].start,
+                "end": matches[0].end,
+                "matched_text": matches[0].matched_text,
+            }
+            if matches
+            else None
+        ),
     }
 
 

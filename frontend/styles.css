@@ -356,18 +356,54 @@ body {
   scroll-margin: 40vh 0;
 }
 
-.doc-paragraph .quote-match {
-  background: rgba(201, 162, 39, 0.72);
+.doc-paragraph .quote-match,
+.doc-paragraph mark.quote-match {
+  background: rgba(201, 162, 39, 0.78) !important;
   color: inherit;
   border-bottom: 3px solid var(--burgundy);
-  outline: 2px solid rgba(139, 46, 46, 0.35);
+  outline: 2px solid rgba(139, 46, 46, 0.45);
   padding: 2px 4px;
   border-radius: 3px;
-  box-shadow: 0 0 14px rgba(201, 162, 39, 0.65);
+  box-shadow: 0 0 14px rgba(201, 162, 39, 0.7);
   animation: match-pulse 1.5s ease-in-out infinite;
   scroll-margin: 40vh 0;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
+}
+
+.proposal-banner {
+  flex-shrink: 0;
+  margin: 0.6rem 0.8rem 0;
+  padding: 0.65rem 0.9rem;
+  background: linear-gradient(180deg, rgba(201, 162, 39, 0.35), rgba(201, 162, 39, 0.18));
+  border: 2px solid var(--burgundy);
+  border-radius: 6px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+
+.proposal-banner.hidden {
+  display: none;
+}
+
+.proposal-banner-label {
+  font-weight: 700;
+  color: var(--burgundy);
+  font-size: 0.92rem;
+  margin-bottom: 0.25rem;
+}
+
+.proposal-banner-text {
+  font-size: 1.05rem;
+  line-height: 1.55;
+  color: var(--ink);
+  max-height: 4.8em;
+  overflow: hidden;
+}
+
+.proposal-banner-hint {
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+  opacity: 0.8;
 }
 
 @keyframes match-pulse {
