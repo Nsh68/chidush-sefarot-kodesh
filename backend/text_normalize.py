@@ -287,3 +287,65 @@ def is_partial_match(matched_text: str, plain_text: str) -> bool:
     if full == 0:
         return False
     return matched < full * 0.85
+
+
+def _spans_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_start < b_end and b_start < a_end
+
+
+def expand_replacement_span(
+    haystack: str, start: int, end: int, plain_text: str
+) -> tuple[int, int]:
+    """מרחיב את טווח ההחלפה לציטוט המלא מהטבלה — כדי שלא יישאר טקסט מקורי."""
+    plain = _strip_wrapping_quotes((plain_text or "").strip())
+    if not plain or not haystack or start < 0 or end <= start:
+        return start, end
+
+    # 1) הופעה מדויקת של כל הטקסט מהטבלה
+    exact_hits: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        idx = haystack.find(plain, pos)
+        if idx < 0:
+            break
+        exact_hits.append((idx, idx + len(plain)))
+        pos = idx + 1
+    for s, e in exact_hits:
+        if _spans_overlap(s, e, start, end):
+            return s, e
+    if len(exact_hits) == 1:
+        return exact_hits[0]
+
+    # 2) התאמה מנורמלת של הציטוט המלא
+    norm_hits = find_all_normalized_positions(haystack, plain)
+    overlapping = [p for p in norm_hits if _spans_overlap(p[0], p[1], start, end)]
+    if overlapping:
+        return max(overlapping, key=lambda p: p[1] - p[0])
+    if len(norm_hits) == 1:
+        return norm_hits[0]
+
+    # 3) רצף האותיות העבריות הארוך ביותר מהציטוט המלא
+    min_len = max(6, int(len(hebrew_letters_only(plain)) * 0.55))
+    h_positions, _ = find_longest_hebrew_substring_positions(
+        haystack, plain, min_len=min_len
+    )
+    best = (start, end)
+    best_len = end - start
+    for s, e in h_positions:
+        length = e - s
+        if length > best_len and _spans_overlap(s, e, start, end):
+            best = (s, e)
+            best_len = length
+    if best != (start, end):
+        return best
+
+    # 4) אם יש מופע עברי יחיד ארוך מספיק — גם בלי חפיפה מדויקת
+    long_enough = [
+        (s, e)
+        for s, e in h_positions
+        if (e - s) >= max(best_len, int(len(hebrew_letters_only(plain)) * 0.7))
+    ]
+    if len(long_enough) == 1:
+        return long_enough[0]
+
+    return start, end

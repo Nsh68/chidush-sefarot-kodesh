@@ -1,6 +1,11 @@
 import re
 
-from backend.quote_fields import pick_verse_and_ref
+from backend.quote_fields import (
+    pick_verse_and_ref,
+    has_vocalized_verse,
+    looks_like_source,
+    split_embedded_ref,
+)
 
 YHWH_RE = re.compile(
     r"י[\u0591-\u05C7]*ה[\u0591-\u05C7]*ו[\u0591-\u05C7]*ה[\u0591-\u05C7]*"
@@ -33,15 +38,44 @@ def format_quoted_verse(text: str) -> str:
     return f"{OPEN_QUOTE}{text}{CLOSE_QUOTE}"
 
 
+class ReplacementBuildError(ValueError):
+    """לא ניתן לבנות טקסט החלפה תקין."""
+
+
 def build_replacement_text(
     vocalized_text: str,
     source: str,
     plain_text: str = "",
 ) -> str:
-    verse, ref = pick_verse_and_ref(vocalized_text, source, plain_text)
-    if not verse:
-        verse = vocalized_text.strip() or source.strip()
-        ref = "" if verse else source.strip()
+    vocalized_text, source = split_embedded_ref(vocalized_text, source)
+    verse, ref = pick_verse_and_ref(vocalized_text, source)
+    if not has_vocalized_verse(verse, plain_text):
+        if looks_like_source(plain_text.strip()) and not vocalized_text.strip():
+            raise ReplacementBuildError(
+                "בשורה זו עמודת «טקסט_במסמך» נראית כמו מקור, וחסר «טקסט_מנוקד». "
+                "מלאי את הפסוק המנוקד בעמודה הנכונה."
+            )
+        if looks_like_source(verse) or (
+            vocalized_text.strip() and looks_like_source(vocalized_text.strip())
+        ):
+            raise ReplacementBuildError(
+                "נמצא רק מקור (למשל «ישעיהו נא ב») בלי פסוק מנוקד. "
+                "מלאי את עמודת «טקסט_מנוקד» בטבלה."
+            )
+        raise ReplacementBuildError(
+            "חסר טקסט מנוקד בעמודת «טקסט_מנוקד» — לא ניתן להחליף."
+        )
+
+    if not ref.strip():
+        if looks_like_source(source.strip()) and source.strip() != verse.strip():
+            ref = source.strip()
+        elif plain_text.strip() and looks_like_source(plain_text.strip()):
+            ref = plain_text.strip()
+
+    if not ref.strip():
+        raise ReplacementBuildError(
+            "חסר מקור בעמודת «מקור» — ההחלפה חייבת לכלול הפניה בסוגריים."
+        )
 
     processed = apply_replacement_rules(verse)
     quoted = format_quoted_verse(processed)

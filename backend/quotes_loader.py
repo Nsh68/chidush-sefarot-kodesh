@@ -9,7 +9,13 @@ import re
 
 from openpyxl import load_workbook
 
-from backend.quote_fields import looks_like_source, looks_like_vocalized, pick_verse_and_ref
+from backend.quote_fields import (
+    looks_like_source,
+    looks_like_vocalized,
+    pick_verse_and_ref,
+    split_embedded_ref,
+    validate_quote_for_replace,
+)
 
 HEBREW_RE = re.compile(r"[\u0590-\u05FF]")
 
@@ -37,6 +43,7 @@ class Quote:
     vocalized_text: str
     source: str
     status: str = "ממתין"
+    replace_error: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -45,6 +52,8 @@ class Quote:
             "vocalized_text": self.vocalized_text,
             "source": self.source,
             "status": self.status,
+            "replace_error": self.replace_error,
+            "can_replace": not self.replace_error and self.status not in ("הוחלף", "דולג"),
         }
 
 
@@ -137,7 +146,8 @@ def _quotes_from_rows(rows: list[list]) -> list[Quote]:
         source = ""
         if col_source is not None and col_source < len(row):
             source = _cell_value(row[col_source])
-        verse, ref = pick_verse_and_ref(vocal, source, plain)
+        vocal, source = split_embedded_ref(vocal, source)
+        verse, ref = pick_verse_and_ref(vocal, source)
         if verse:
             vocal = verse
         if ref:
@@ -145,6 +155,7 @@ def _quotes_from_rows(rows: list[list]) -> list[Quote]:
         status = "ממתין"
         if col_status is not None and col_status < len(row):
             status = _cell_value(row[col_status]) or "ממתין"
+        replace_error = validate_quote_for_replace(plain, vocal, source) or ""
         quotes.append(
             Quote(
                 id=quote_id,
@@ -152,6 +163,7 @@ def _quotes_from_rows(rows: list[list]) -> list[Quote]:
                 vocalized_text=vocal,
                 source=source,
                 status=status,
+                replace_error=replace_error,
             )
         )
     return quotes

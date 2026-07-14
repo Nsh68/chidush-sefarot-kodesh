@@ -20,6 +20,14 @@ const state = {
   manualEditActive: false,
   editingParaIndex: null,
   editDebounceTimer: null,
+  blockDomToServerSync: false,
+  skipFlushEdits: false,
+  docSelection: null,
+  pendingSelection: null,
+  syncEpoch: 0,
+  lastReplacement: null,
+  pdfUrl: null,
+  pdfName: "",
 };
 
 const SCROLL_DURATION_MS = 800;
@@ -39,6 +47,12 @@ const $ = (sel) => document.querySelector(sel);
 const docxPickBtn = $("#docx-pick-btn");
 const docxInput = $("#docx-input");
 const quotesInput = $("#quotes-input");
+const pdfInput = $("#pdf-input");
+const pdfFrame = $("#pdf-frame");
+const pdfPlaceholder = $("#pdf-placeholder");
+const pdfPanel = $("#pdf-panel");
+const pdfClearBtn = $("#pdf-clear-btn");
+const pdfTitleName = $("#pdf-title-name");
 const undoBtn = $("#undo-btn");
 const saveBtn = $("#save-btn");
 const saveBtnSticky = $("#save-btn-sticky");
@@ -93,7 +107,13 @@ async function loadFiles() {
 
     const paraCount = result.paragraph_count ?? state.paragraphs.length;
     const quoteCount = result.quote_count ?? state.quotes.length;
-    statusBar.textContent = `${result.docx_name} | ${result.quotes_name} — ${paraCount} פסקאות, ${quoteCount} ציטוטים`;
+    const readyCount = result.ready_count ?? state.quotes.filter((q) => !q.replace_error).length;
+    const invalidCount = result.invalid_count ?? quoteCount - readyCount;
+    const readyPart =
+      invalidCount > 0
+        ? ` — ${readyCount} מוכנים להחלפה, ${invalidCount} חסרים ניקוד`
+        : "";
+    statusBar.textContent = `${result.docx_name} | ${result.quotes_name} — ${paraCount} פסקאות, ${quoteCount} ציטוטים${readyPart}`;
     state.statusMessage = statusBar.textContent;
 
     undoBtn.disabled = false;
@@ -105,6 +125,11 @@ async function loadFiles() {
       showToast("המסמך נטען אך לא נמצא טקסט");
     } else if (quoteCount === 0) {
       showToast('לא נמצאו ציטוטים — בדקי את שמות העמודות בקובץ');
+    } else if (invalidCount > 0) {
+      showToast(
+        `${readyCount} ציטוטים מוכנים להחלפה. ${invalidCount} שורות חסרות ניקוד בעמודת «טקסט_מנוקד» — מסומנות באדום.`,
+        6000
+      );
     } else {
       const saveHint = state.docxFileHandle
         ? " — שמירה תעדכן את קובץ ה-Word המקורי"
@@ -191,32 +216,147 @@ quotesInput.addEventListener("change", () => {
   onFileChange();
 });
 
-async function refreshAll() {
+function clearPdfViewer() {
+  if (state.pdfUrl) {
+    URL.revokeObjectURL(state.pdfUrl);
+  }
+  state.pdfUrl = null;
+  state.pdfName = "";
+  if (pdfFrame) {
+    pdfFrame.src = "";
+    pdfFrame.classList.add("hidden");
+  }
+  if (pdfPlaceholder) pdfPlaceholder.classList.remove("hidden");
+  if (pdfPanel) pdfPanel.classList.add("panel-pdf--empty");
+  if (pdfClearBtn) pdfClearBtn.disabled = true;
+  if (pdfTitleName) pdfTitleName.textContent = "";
+}
+
+function loadPdfFile(file) {
+  if (!file) return;
+  clearPdfViewer();
+  state.pdfUrl = URL.createObjectURL(file);
+  state.pdfName = file.name || "סריקה.pdf";
+  if (pdfFrame) {
+    pdfFrame.src = state.pdfUrl;
+    pdfFrame.classList.remove("hidden");
+  }
+  if (pdfPlaceholder) pdfPlaceholder.classList.add("hidden");
+  if (pdfPanel) pdfPanel.classList.remove("panel-pdf--empty");
+  if (pdfClearBtn) pdfClearBtn.disabled = false;
+  if (pdfTitleName) pdfTitleName.textContent = `— ${state.pdfName}`;
+  showToast(`PDF נטען: ${state.pdfName}`);
+}
+
+if (pdfInput) {
+  pdfInput.addEventListener("change", () => {
+    const file = pdfInput.files[0];
+    if (file) loadPdfFile(file);
+  });
+}
+
+if (pdfClearBtn) {
+  pdfClearBtn.addEventListener("click", () => {
+    clearPdfViewer();
+    if (pdfInput) pdfInput.value = "";
+    showToast("PDF הוסר");
+  });
+}
+
+async function refreshAll(options = {}) {
   const [docData, quotesData] = await Promise.all([
     api("/document"),
     api("/quotes"),
   ]);
   state.paragraphs = docData.paragraphs;
   state.quotes = quotesData.quotes;
+  if (options.skipFlushEdits) state.skipFlushEdits = true;
   await renderDocument(state.currentMatches);
+  state.skipFlushEdits = false;
   renderQuotes(searchInput.value);
+  scrollToSelectedQuote();
+}
+
+function resolveMatchOffsets(text, match) {
+  if (!text || !match) return null;
+  const start = Number(match.start);
+  const end = Number(match.end);
+  const matched = match.matched_text || "";
+
+  if (
+    Number.isFinite(start) &&
+    Number.isFinite(end) &&
+    end > start &&
+    start >= 0 &&
+    end <= text.length
+  ) {
+    const slice = text.slice(start, end);
+    if (!matched || slice === matched) {
+      return { start, end };
+    }
+  }
+
+  if (matched) {
+    const idx = text.indexOf(matched);
+    if (idx >= 0) return { start: idx, end: idx + matched.length };
+  }
+
+  if (
+    Number.isFinite(start) &&
+    Number.isFinite(end) &&
+    end > start &&
+    start < text.length
+  ) {
+    return { start: Math.max(0, start), end: Math.min(end, text.length) };
+  }
+  return null;
 }
 
 function renderParagraphText(text, matches) {
   if (!matches.length) return escapeHtml(text);
-  const sorted = [...matches].sort((a, b) => a.start - b.start);
+  const resolved = matches
+    .map((m) => resolveMatchOffsets(text, m))
+    .filter(Boolean)
+    .sort((a, b) => a.start - b.start);
+  if (!resolved.length) return escapeHtml(text);
+
   let html = "";
   let pos = 0;
-  for (const m of sorted) {
-    const start = Number(m.start);
-    const end = Number(m.end);
-    if (end <= start || start < pos) continue;
-    html += escapeHtml(text.slice(pos, start));
-    html += `<span class="quote-match">${escapeHtml(text.slice(start, end))}</span>`;
-    pos = end;
+  for (const m of resolved) {
+    if (m.start < pos) continue;
+    html += escapeHtml(text.slice(pos, m.start));
+    html += `<span class="quote-match" contenteditable="false">${escapeHtml(
+      text.slice(m.start, m.end)
+    )}</span>`;
+    pos = m.end;
   }
   html += escapeHtml(text.slice(pos));
   return html;
+}
+
+function renderParagraphWithOptionalReplacement(text, paraIdx, matches) {
+  // סימון ההחלפה האחרונה לא אמור לבטל סימון פסוק נוכחי
+  if (matches && matches.length) {
+    return renderParagraphText(text, matches);
+  }
+  const repl = state.lastReplacement;
+  if (
+    repl &&
+    Number(repl.paragraph_index) === Number(paraIdx) &&
+    repl.text &&
+    text.includes(repl.text)
+  ) {
+    const start = text.indexOf(repl.text);
+    const end = start + repl.text.length;
+    return (
+      escapeHtml(text.slice(0, start)) +
+      `<span class="quote-replaced" contenteditable="false">${escapeHtml(
+        text.slice(start, end)
+      )}</span>` +
+      escapeHtml(text.slice(end))
+    );
+  }
+  return renderParagraphText(text, matches);
 }
 
 function afterLayout(fn) {
@@ -274,39 +414,84 @@ function unlockScrollAfterAnimation(token) {
 }
 
 async function centerInContainer(container, element) {
-  if (!container || !element || !container.contains(element)) return;
+  if (!container || !element) return;
+  if (!container.contains(element)) return;
   const targetTop = getCenterScrollTop(container, element);
   await animateScrollTop(container, targetTop);
+}
+
+function scrollElementIntoView(element) {
+  if (!element) return;
+  try {
+    element.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+  } catch {
+    element.scrollIntoView();
+  }
 }
 
 async function scrollDocToQuote() {
   const target =
     docContent.querySelector(".quote-match") ||
-    docContent.querySelector(".doc-paragraph.highlighted");
-  if (target) await centerInContainer(docContent, target);
+    docContent.querySelector(".doc-paragraph.highlighted") ||
+    docContent.querySelector(".doc-paragraph.replaced-flash");
+  if (!target) return;
+  if (docContent.contains(target)) {
+    await centerInContainer(docContent, target);
+    // מעבר שני אחרי paint — מונע מצב שהפריים נשאר לא ממורכז
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+    await centerInContainer(docContent, target);
+  } else {
+    scrollElementIntoView(target);
+  }
 }
 
 async function scrollQuotesToRow(quoteId) {
   const row = quotesList.querySelector(`.quote-row[data-id="${quoteId}"]`);
-  if (row) await centerInContainer(quotesList, row);
+  if (!row) return;
+  if (quotesList.contains(row)) {
+    await centerInContainer(quotesList, row);
+  } else {
+    scrollElementIntoView(row);
+  }
+}
+
+async function scrollToParagraph(paraIndex) {
+  const el = docContent.querySelector(`.doc-paragraph[data-para="${paraIndex}"]`);
+  if (!el) return;
+  el.classList.add("replaced-flash");
+  if (docContent.contains(el)) {
+    await centerInContainer(docContent, el);
+  } else {
+    scrollElementIntoView(el);
+  }
+  setTimeout(() => el.classList.remove("replaced-flash"), 2500);
 }
 
 function scrollBothPanelsToQuote(quoteId) {
   afterLayout(async () => {
     const token = lockScrollDuringAnimation();
-    const row = quotesList.querySelector(`.quote-row[data-id="${quoteId}"]`);
-    const docTarget =
-      docContent.querySelector(".quote-match") ||
-      docContent.querySelector(".doc-paragraph.highlighted");
-
-    const jobs = [];
-    if (row) jobs.push(scrollQuotesToRow(quoteId));
-    if (docTarget) jobs.push(scrollDocToQuote());
-    await Promise.all(jobs);
-
+    await Promise.all([scrollQuotesToRow(quoteId), scrollDocToQuote()]);
     if (token !== state.scrollAnimToken) return;
     unlockScrollAfterAnimation(token);
   });
+}
+
+function scrollPanelsToQuoteNow(quoteId) {
+  return new Promise((resolve) => {
+    afterLayout(async () => {
+      const token = lockScrollDuringAnimation();
+      await Promise.all([scrollQuotesToRow(quoteId), scrollDocToQuote()]);
+      if (token === state.scrollAnimToken) unlockScrollAfterAnimation(token);
+      resolve();
+    });
+  });
+}
+
+function scrollToSelectedQuote() {
+  if (state.selectedQuoteId == null) return;
+  afterLayout(() => scrollBothPanelsToQuote(state.selectedQuoteId));
 }
 
 function findNextPendingQuote(afterId) {
@@ -320,11 +505,136 @@ function findNextPendingQuote(afterId) {
 async function advanceToNextQuote(completedId) {
   const next = findNextPendingQuote(completedId);
   if (!next) return;
+  // תמיד מאתר, מסמן במרכז הפריים, וממרכז גם את שורת הטבלה
   await selectQuote(next.id, false, true);
 }
 
+function getTextOffsetInNode(root, targetNode, targetOffset) {
+  if (targetNode === root) {
+    return Math.min(targetOffset, (root.textContent || "").length);
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let count = 0;
+  let current;
+  while ((current = walker.nextNode())) {
+    if (current === targetNode) {
+      return count + targetOffset;
+    }
+    count += current.textContent.length;
+  }
+  return count;
+}
+
+function resolveSelectionAgainstParagraph(sel) {
+  if (!sel) return null;
+  const para = state.paragraphs.find((p) => p.index === sel.paragraph_index);
+  if (!para || !para.text) return null;
+  const text = para.text;
+  const selected = (sel.text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!selected.trim()) return null;
+
+  if (
+    sel.start >= 0 &&
+    sel.end <= text.length &&
+    text.slice(sel.start, sel.end) === selected
+  ) {
+    return {
+      paragraph_index: sel.paragraph_index,
+      start: sel.start,
+      end: sel.end,
+      text: selected,
+    };
+  }
+
+  let idx = text.indexOf(selected);
+  if (idx < 0) {
+    const collapsed = selected.replace(/\s+/g, " ").trim();
+    const collapsedPara = text.replace(/\s+/g, " ");
+    const cIdx = collapsedPara.indexOf(collapsed);
+    if (cIdx < 0) return null;
+    // Approximate: locate first/last chars in original
+    idx = text.indexOf(selected.trim());
+    if (idx < 0) return null;
+  }
+  return {
+    paragraph_index: sel.paragraph_index,
+    start: idx,
+    end: idx + selected.length,
+    text: text.slice(idx, idx + selected.length),
+  };
+}
+
+function captureDocumentSelection() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const startEl =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? range.startContainer
+      : range.startContainer.parentElement;
+  const endEl =
+    range.endContainer.nodeType === Node.ELEMENT_NODE
+      ? range.endContainer
+      : range.endContainer.parentElement;
+  if (!startEl || !endEl) return null;
+  const startPara = startEl.closest(".doc-paragraph[data-para]");
+  const endPara = endEl.closest(".doc-paragraph[data-para]");
+  if (!startPara || !endPara || startPara !== endPara) return null;
+  if (!docContent.contains(startPara)) return null;
+
+  const start = getTextOffsetInNode(
+    startPara,
+    range.startContainer,
+    range.startOffset
+  );
+  const end = getTextOffsetInNode(
+    endPara,
+    range.endContainer,
+    range.endOffset
+  );
+  if (end <= start) return null;
+
+  const paraIndex = parseInt(startPara.dataset.para, 10);
+  if (Number.isNaN(paraIndex)) return null;
+  const selectedText = (startPara.textContent || "").slice(start, end);
+  if (!selectedText.trim()) return null;
+
+  return resolveSelectionAgainstParagraph({
+    paragraph_index: paraIndex,
+    start,
+    end,
+    text: selectedText,
+  });
+}
+
+function rememberDocumentSelection() {
+  const captured = captureDocumentSelection();
+  if (captured) {
+    state.docSelection = captured;
+    statusBar.textContent = `סומן במסמך (${captured.text.slice(0, 40)}${captured.text.length > 40 ? "…" : ""}) — לחצי «החלף» בשורה הרצויה`;
+  }
+}
+
+function clearDocumentSelectionMemory() {
+  state.docSelection = null;
+  state.pendingSelection = null;
+}
+
+function activeManualSelection() {
+  return state.pendingSelection || state.docSelection;
+}
+
+function selectionPayload(sel) {
+  if (!sel) return {};
+  return {
+    paragraph_index: sel.paragraph_index,
+    start: sel.start,
+    end: sel.end,
+  };
+}
+
 function getParagraphPlainText(el) {
-  return el.innerText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return el.innerText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
 }
 
 function collectParagraphEditsFromDOM() {
@@ -333,25 +643,40 @@ function collectParagraphEditsFromDOM() {
     const idx = parseInt(el.dataset.para, 10);
     const text = getParagraphPlainText(el);
     const para = state.paragraphs.find((p) => p.index === idx);
-    if (para && para.text !== text) edits.push({ idx, text });
+    if (!para) return;
+    const paraText = (para.text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
+    if (paraText !== text) edits.push({ idx, text });
   });
   return edits;
 }
 
 async function syncParagraphEdit(paraIndex, text, options = {}) {
+  if (state.blockDomToServerSync || state.replacing) return;
   const para = state.paragraphs.find((p) => p.index === paraIndex);
   if (!para || para.text === text) return;
+  const epoch = state.syncEpoch;
 
   try {
+    if (state.blockDomToServerSync || state.replacing) return;
     const result = await api("/edit-paragraph", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paragraph_index: paraIndex, text }),
     });
+    // אם בינתיים התחילה החלפה — אל תדרסי את התוצאה בזיכרון המקומי
+    if (
+      epoch !== state.syncEpoch ||
+      state.blockDomToServerSync ||
+      state.replacing
+    ) {
+      return;
+    }
     if (result.success && result.changed) {
       para.text = result.text ?? text;
       setDirty(true);
+      // אל תמחקי סימון פסוק על שינוי "שקט"/נרמול — רק על עריכה ידנית ממש
       if (
+        !options.silent &&
         state.selectedQuoteId != null &&
         state.currentMatches.some(
           (m) => Number(m.paragraph_index) === paraIndex
@@ -364,7 +689,7 @@ async function syncParagraphEdit(paraIndex, text, options = {}) {
       }
     }
   } catch (e) {
-    if (!options.silent) showToast(e.message);
+    if (!options.silent && !state.replacing) showToast(e.message);
   }
 }
 
@@ -375,6 +700,7 @@ async function syncParagraphFromElement(el, options = {}) {
 }
 
 async function flushPendingEdits() {
+  if (state.skipFlushEdits || state.blockDomToServerSync) return;
   clearTimeout(state.editDebounceTimer);
   const edits = collectParagraphEditsFromDOM();
   for (const { idx, text } of edits) {
@@ -400,7 +726,8 @@ function bindDocumentEditors() {
     if (e.relatedTarget && para.contains(e.relatedTarget)) return;
     state.manualEditActive = false;
     state.editingParaIndex = null;
-    syncParagraphFromElement(para, { silent: true });
+    // לא מסנכרנים ב-focusout — זה היה דורס החלפות
+    // (מירוץ: focusout רץ לפני לחיצה על «החלף» ושולח טקסט ישן לשרת)
   });
 
   docContent.addEventListener("input", (e) => {
@@ -408,24 +735,52 @@ function bindDocumentEditors() {
     if (!para) return;
     clearTimeout(state.editDebounceTimer);
     state.editDebounceTimer = setTimeout(() => {
+      if (state.blockDomToServerSync || state.replacing) return;
       syncParagraphFromElement(para, { silent: true });
     }, 1200);
+  });
+
+  docContent.addEventListener("mouseup", () => {
+    rememberDocumentSelection();
+  });
+
+  docContent.addEventListener("keyup", (e) => {
+    if (e.shiftKey || e.key === "Shift") {
+      rememberDocumentSelection();
+    }
+  });
+
+  document.addEventListener("selectionchange", () => {
+    const anchor = window.getSelection()?.anchorNode;
+    if (
+      !docContent.contains(document.activeElement) &&
+      !(anchor && docContent.contains(anchor))
+    ) {
+      return;
+    }
+    const captured = captureDocumentSelection();
+    if (captured) state.docSelection = captured;
   });
 }
 
 bindDocumentEditors();
 
 async function renderDocument(highlightMatches = []) {
-  if (state.manualEditActive && state.editingParaIndex != null) {
-    await flushPendingEdits();
-    applyQuoteHighlights(highlightMatches);
-    if (highlightMatches.length) {
-      afterLayout(() => scrollDocToQuote());
+  const matches = Array.isArray(highlightMatches) ? [...highlightMatches] : [];
+
+  // בעת סימון ציטוט — לא עושים flush, כדי לא למחוק matches / לא לדרוס את הסימון
+  if (!(state.skipFlushEdits || matches.length)) {
+    if (state.manualEditActive && state.editingParaIndex != null) {
+      await flushPendingEdits();
+      applyQuoteHighlights(matches);
+      return;
     }
+    await flushPendingEdits();
+  } else if (state.manualEditActive && state.editingParaIndex != null) {
+    applyQuoteHighlights(matches);
+    if (matches.length) afterLayout(() => scrollDocToQuote());
     return;
   }
-
-  await flushPendingEdits();
 
   if (!state.paragraphs.length) {
     docContent.innerHTML = '<p class="placeholder">אין תוכן במסמך</p>';
@@ -433,17 +788,21 @@ async function renderDocument(highlightMatches = []) {
   }
 
   const highlightParaIndices = new Set(
-    highlightMatches.map((m) => Number(m.paragraph_index))
+    matches.map((m) => Number(m.paragraph_index))
   );
 
   docContent.innerHTML = state.paragraphs
     .map((p) => {
       const paraIdx = Number(p.index);
       const isHighlighted = highlightParaIndices.has(paraIdx);
-      const paraMatches = highlightMatches.filter(
+      const paraMatches = matches.filter(
         (m) => Number(m.paragraph_index) === paraIdx
       );
-      const text = renderParagraphText(p.text, paraMatches);
+      const text = renderParagraphWithOptionalReplacement(
+        p.text,
+        paraIdx,
+        paraMatches
+      );
       const tableClass = p.source === "table" ? " doc-table-row" : "";
       const tableHint =
         p.source === "table"
@@ -453,14 +812,15 @@ async function renderDocument(highlightMatches = []) {
     })
     .join("");
 
-  if (highlightMatches.length) {
+  if (matches.length) {
     afterLayout(() => scrollDocToQuote());
   }
 }
 
 function applyQuoteHighlights(highlightMatches) {
+  const matches = Array.isArray(highlightMatches) ? [...highlightMatches] : [];
   const highlightParaIndices = new Set(
-    highlightMatches.map((m) => Number(m.paragraph_index))
+    matches.map((m) => Number(m.paragraph_index))
   );
 
   docContent.querySelectorAll(".doc-paragraph[data-para]").forEach((el) => {
@@ -468,18 +828,15 @@ function applyQuoteHighlights(highlightMatches) {
     const para = state.paragraphs.find((p) => p.index === paraIdx);
     if (!para) return;
 
-    if (paraIdx === state.editingParaIndex) {
-      el.classList.toggle(
-        "highlighted",
-        highlightParaIndices.has(paraIdx)
-      );
-      return;
-    }
-
-    const paraMatches = highlightMatches.filter(
+    // גם בזמן עריכה — מסמנים את הפסוק (contenteditable=false על ה-span שומר את הסימון)
+    const paraMatches = matches.filter(
       (m) => Number(m.paragraph_index) === paraIdx
     );
-    el.innerHTML = renderParagraphText(para.text, paraMatches);
+    el.innerHTML = renderParagraphWithOptionalReplacement(
+      para.text,
+      paraIdx,
+      paraMatches
+    );
     el.classList.toggle("highlighted", highlightParaIndices.has(paraIdx));
   });
 }
@@ -532,18 +889,30 @@ function renderQuotes(filter = "") {
     .map((quote) => {
       const isSelected = quote.id === state.selectedQuoteId;
       const canAct = quote.status !== "הוחלף" && quote.status !== "דולג";
+      const canReplace = canAct && !quote.replace_error && quote.can_replace !== false;
+      const warning = quote.replace_error
+        ? `<div class="quote-warning">${escapeHtml(quote.replace_error)}</div>`
+        : "";
+      const readyClass =
+        canReplace && !quote.replace_error ? " quote-row--ready" : "";
+      const vocalPreview =
+        quote.vocalized_text && !quote.replace_error
+          ? `<div class="quote-vocal" title="טקסט מנוקד שיוכנס בהחלפה">${escapeHtml(quote.vocalized_text)}</div>`
+          : "";
       return `
-    <div class="quote-row ${statusClass(quote.status)}${isSelected ? " selected" : ""}"
+    <div class="quote-row ${statusClass(quote.status)}${isSelected ? " selected" : ""}${quote.replace_error ? " quote-row--invalid" : ""}${readyClass}"
          data-id="${quote.id}">
       <div class="quote-row-body">
         <div class="quote-plain">${escapeHtml(quote.plain_text || "")}</div>
+        ${vocalPreview}
+        ${warning}
         <div class="quote-meta">
           <span>${escapeHtml(quote.source || "—")}</span>
           <span class="quote-status ${statusLabelClass(quote.status)}">${quote.status}</span>
         </div>
       </div>
       <div class="quote-row-actions">
-        <button class="btn btn-gold btn-sm row-replace-btn" data-id="${quote.id}" ${quote.status === "הוחלף" || state.replacing ? "disabled" : ""}>החלף</button>
+        <button class="btn btn-gold btn-sm row-replace-btn" data-id="${quote.id}" ${!canReplace || state.replacing ? "disabled" : ""} title="${quote.replace_error ? escapeHtml(quote.replace_error) : ""}">החלף</button>
         <button class="btn btn-secondary btn-sm row-skip-btn" data-id="${quote.id}" ${!canAct || state.replacing ? "disabled" : ""}>דלג</button>
       </div>
     </div>`;
@@ -572,6 +941,19 @@ function renderQuotes(filter = "") {
     });
   });
 }
+
+quotesList.addEventListener("mousedown", (e) => {
+  if (!e.target.closest(".row-replace-btn, .row-skip-btn")) return;
+  state.pendingSelection =
+    resolveSelectionAgainstParagraph(captureDocumentSelection()) ||
+    resolveSelectionAgainstParagraph(state.docSelection) ||
+    state.docSelection;
+  state.blockDomToServerSync = true;
+  state.syncEpoch += 1;
+  state.manualEditActive = false;
+  state.editingParaIndex = null;
+  clearTimeout(state.editDebounceTimer);
+}, true);
 
 searchInput.addEventListener("input", () => renderQuotes(searchInput.value));
 
@@ -607,13 +989,18 @@ async function selectQuote(quoteId, isClick = false, force = false) {
     quoteId === state.selectedQuoteId &&
     state.currentMatches.length
   ) {
+    await scrollPanelsToQuoteNow(quoteId);
     return;
   }
   const requestId = ++state.locateRequestId;
   state.selectedQuoteId = quoteId;
+  state.lastReplacement = null;
   const quote = state.quotes.find((q) => q.id === quoteId);
   if (!quote) return;
 
+  if (isClick || force) {
+    renderQuotes(searchInput.value);
+  }
   updateSelectedRow(quoteId, "locating");
   statusBar.textContent = "מחפש במסמך...";
 
@@ -625,21 +1012,39 @@ async function selectQuote(quoteId, isClick = false, force = false) {
     });
     if (requestId !== state.locateRequestId) return;
 
+    // סנכרון טקסט המסמך עם השרת כדי שהאופסטים יתאימו לסימון
+    try {
+      const docData = await api("/document");
+      if (requestId !== state.locateRequestId) return;
+      state.paragraphs = docData.paragraphs || state.paragraphs;
+    } catch (_) {
+      /* ממשיכים עם המצב המקומי */
+    }
+
     state.currentMatches = loc.matches || [];
     updateSelectedRow(quoteId, loc.found ? "" : "not-found");
     restoreStatusBar();
 
     if (loc.found) {
+      clearDocumentSelectionMemory();
+      state.skipFlushEdits = true;
       await renderDocument(state.currentMatches);
-      scrollBothPanelsToQuote(quoteId);
+      state.skipFlushEdits = false;
+      await scrollPanelsToQuoteNow(quoteId);
       if (loc.total_matches > 1 && isClick) {
         showToast(`נמצאו ${loc.total_matches} מופעים — מחליף את הראשון`);
       }
     } else {
       state.currentMatches = [];
+      state.skipFlushEdits = true;
       await renderDocument();
+      state.skipFlushEdits = false;
+      afterLayout(() => scrollQuotesToRow(quoteId));
       if (isClick) {
-        showToast("הציטוט לא נמצא במסמך — ייתכן הבדל בין OCR לטבלה");
+        showToast(
+          "הציטוט לא נמצא במדויק — סמני את הקטע במסמך ולחצי «החלף»",
+          5000
+        );
       }
     }
   } catch (e) {
@@ -651,41 +1056,131 @@ async function selectQuote(quoteId, isClick = false, force = false) {
   }
 }
 
+async function applyReplaceSuccess(quoteId, result) {
+  if (result.paragraph_index != null && result.paragraph_text != null) {
+    const para = state.paragraphs.find(
+      (p) => p.index === result.paragraph_index
+    );
+    if (para) para.text = result.paragraph_text;
+  }
+  const quote = state.quotes.find((q) => q.id === quoteId);
+  if (quote) quote.status = "הוחלף";
+
+  const snippet = (result.replacement_text || "").slice(0, 72);
+  const modeHint = result.is_manual ? " (לפי סימון)" : "";
+  showToast(
+    snippet
+      ? `הוחלף${modeHint}: ${snippet}${result.replacement_text.length > 72 ? "…" : ""}`
+      : `הוחלף${modeHint} — לחצי 'שמור מסמך'`
+  );
+  setDirty(true);
+  state.currentMatches = [];
+  clearDocumentSelectionMemory();
+  if (result.replacement_text) {
+    state.lastReplacement = {
+      paragraph_index: result.paragraph_index,
+      text: result.replacement_text,
+    };
+    setTimeout(() => {
+      if (
+        state.lastReplacement &&
+        state.lastReplacement.text === result.replacement_text
+      ) {
+        state.lastReplacement = null;
+        renderDocument(state.currentMatches);
+      }
+    }, 8000);
+  }
+
+  // עדכון מהשרת ואז מעבר לציטוט הבא — מסומן ובמרכז
+  try {
+    const [docData, quotesData] = await Promise.all([
+      api("/document"),
+      api("/quotes"),
+    ]);
+    state.paragraphs = docData.paragraphs;
+    state.quotes = quotesData.quotes;
+  } catch (_) {
+    /* המסך כבר מעודכן מקומית */
+  }
+
+  state.skipFlushEdits = true;
+  await renderDocument();
+  state.skipFlushEdits = false;
+  renderQuotes(searchInput.value);
+
+  await advanceToNextQuote(quoteId);
+}
+
 async function doReplace(quoteId) {
   if (state.replacing) return;
   state.replacing = true;
+  state.blockDomToServerSync = true;
+  state.syncEpoch += 1;
+  state.manualEditActive = false;
+  state.editingParaIndex = null;
+  clearTimeout(state.editDebounceTimer);
+
+  // רק סימון מכוון לפני «החלף» (mousedown) או בחירה פעילה כרגע —
+  // לא משתמשים ב-docSelection ישן כדי לא לדרוס איתור אוטומטי
+  let manualSel = resolveSelectionAgainstParagraph(
+    state.pendingSelection || captureDocumentSelection()
+  );
+  state.pendingSelection = null;
+
   renderQuotes(searchInput.value);
 
   try {
-    if (state.selectedQuoteId !== quoteId || !state.currentMatches.length) {
+    if (
+      !manualSel &&
+      (state.selectedQuoteId !== quoteId || !state.currentMatches.length)
+    ) {
       await selectQuote(quoteId, true);
-      if (!state.currentMatches.length) return;
+    } else {
+      state.selectedQuoteId = quoteId;
     }
+
+    if (!manualSel && !state.currentMatches.length) {
+      // נסיון אחרון: בחירה ישנה רק אם אין איתור אוטומטי
+      manualSel = resolveSelectionAgainstParagraph(state.docSelection);
+      if (!manualSel) {
+        showToast(
+          "סמני במסמך את הקטע להחלפה, ואז לחצי שוב על «החלף»",
+          5000
+        );
+        return;
+      }
+    }
+
+    const body = {
+      quote_id: quoteId,
+      match_index: 0,
+      ...selectionPayload(manualSel),
+    };
 
     const result = await api("/replace", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ quote_id: quoteId, match_index: 0 }),
+      body: JSON.stringify(body),
     });
 
     if (result.success) {
-      showToast("הוחלף — לחצי 'שמור מסמך' לשמירה לקובץ");
-      setDirty(true);
-      state.currentMatches = [];
-      await refreshAll();
-      await advanceToNextQuote(quoteId);
+      await applyReplaceSuccess(quoteId, result);
     } else {
       showToast(result.error || "שגיאה בהחלפה");
     }
   } catch (e) {
     showToast(e.message);
   } finally {
+    state.blockDomToServerSync = false;
     state.replacing = false;
     renderQuotes(searchInput.value);
   }
 }
 
 async function doSkip(quoteId) {
+  state.blockDomToServerSync = true;
+  clearTimeout(state.editDebounceTimer);
   if (state.selectedQuoteId !== quoteId) {
     await selectQuote(quoteId, false);
   }
@@ -697,26 +1192,32 @@ async function doSkip(quoteId) {
     });
     showToast("סומן כ'דולג'");
     state.currentMatches = [];
-    await refreshAll();
+    await refreshAll({ skipFlushEdits: true });
     await advanceToNextQuote(quoteId);
   } catch (e) {
     showToast(e.message);
+  } finally {
+    state.blockDomToServerSync = false;
   }
 }
 
 async function doUndo() {
+  state.blockDomToServerSync = true;
+  clearTimeout(state.editDebounceTimer);
   try {
     const result = await api("/undo", { method: "POST" });
     if (result.success) {
       showToast("בוטל");
       setDirty(true);
-      await refreshAll();
+      await refreshAll({ skipFlushEdits: true });
       renderQuotes(searchInput.value);
     } else {
       showToast(result.error || "אין מה לבטל");
     }
   } catch (e) {
     showToast(e.message);
+  } finally {
+    state.blockDomToServerSync = false;
   }
 }
 
@@ -750,18 +1251,19 @@ async function doSave() {
     const blob = await res.blob();
     const filename = state.docxFile?.name || result.docx_name || "document.docx";
 
+    let savedOk = false;
     if (state.docxFileHandle) {
       try {
         await writeBlobToHandle(state.docxFileHandle, blob);
         showToast(`נשמר בקובץ המקורי: ${state.docxFileHandle.name}`);
         setDirty(false);
-        return;
+        savedOk = true;
       } catch {
         showToast("לא ניתן לכתוב לקובץ המקורי — מוריד עותק");
       }
     }
 
-    if (window.showSaveFilePicker) {
+    if (!savedOk && window.showSaveFilePicker) {
       try {
         const handle = await window.showSaveFilePicker({
           suggestedName: filename,
@@ -779,7 +1281,7 @@ async function doSave() {
         state.docxFileHandle = handle;
         showToast("המסמך נשמר בהצלחה");
         setDirty(false);
-        return;
+        savedOk = true;
       } catch (e) {
         if (e.name === "AbortError") {
           showToast("השמירה בוטלה");
@@ -788,9 +1290,30 @@ async function doSave() {
       }
     }
 
-    await downloadDocxBlob(filename);
-    showToast("הקובץ הורד — שמרי אותו במקום המסמך המקורי");
-    setDirty(false);
+    if (!savedOk) {
+      await downloadDocxBlob(filename);
+      showToast("הקובץ הורד — שמרי אותו במקום המסמך המקורי");
+      setDirty(false);
+      savedOk = true;
+    }
+
+    // אחרי שמירה — נקה בחירות ישנות ומאתר מחדש את הציטוט הנוכחי כדי להמשיך
+    clearDocumentSelectionMemory();
+    state.blockDomToServerSync = false;
+    state.replacing = false;
+    const resumeId =
+      state.selectedQuoteId ??
+      findNextPendingQuote(-1)?.id ??
+      null;
+    if (resumeId != null) {
+      const q = state.quotes.find((x) => x.id === resumeId);
+      if (q && q.status === "ממתין") {
+        await selectQuote(resumeId, false, true);
+      } else {
+        const next = findNextPendingQuote(resumeId);
+        if (next) await selectQuote(next.id, false, true);
+      }
+    }
   } catch (e) {
     showToast(e.message);
   }

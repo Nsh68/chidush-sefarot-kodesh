@@ -51,11 +51,17 @@ class LocateRequest(BaseModel):
 class PreviewRequest(BaseModel):
     quote_id: int
     match_index: int = 0
+    paragraph_index: int | None = None
+    start: int | None = None
+    end: int | None = None
 
 
 class ReplaceRequest(BaseModel):
     quote_id: int
     match_index: int = 0
+    paragraph_index: int | None = None
+    start: int | None = None
+    end: int | None = None
 
 
 class SkipRequest(BaseModel):
@@ -110,12 +116,16 @@ async def load_files(
     session.quotes = quotes
 
     paragraphs = handler.get_paragraphs()
+    ready_count = sum(1 for q in quotes if not q.replace_error)
+    invalid_count = len(quotes) - ready_count
 
     return {
         "success": True,
         "docx_name": docx_path.name,
         "quotes_name": quotes_path.name,
         "quote_count": len(quotes),
+        "ready_count": ready_count,
+        "invalid_count": invalid_count,
         "paragraph_count": len(paragraphs),
         "paragraphs": [{"index": p.index, "text": p.text, "source": p.source} for p in paragraphs],
         "quotes": [q.to_dict() for q in quotes],
@@ -170,6 +180,9 @@ def preview_replace(req: PreviewRequest):
         quote.vocalized_text,
         quote.source,
         req.match_index,
+        paragraph_index=req.paragraph_index,
+        start=req.start,
+        end=req.end,
     )
     result["quote_id"] = quote.id
     return result
@@ -186,6 +199,9 @@ def replace_quote(req: ReplaceRequest):
         quote.vocalized_text,
         quote.source,
         req.match_index,
+        paragraph_index=req.paragraph_index,
+        start=req.start,
+        end=req.end,
     )
     if result.get("success"):
         quote.status = "הוחלף"

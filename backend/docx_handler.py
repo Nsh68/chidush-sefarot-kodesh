@@ -8,8 +8,13 @@ from pathlib import Path
 from docx import Document
 from docx.table import _Cell
 
-from backend.replacements import build_replacement_text
-from backend.text_normalize import find_best_positions, is_partial_match, might_contain_quote
+from backend.replacements import ReplacementBuildError, build_replacement_text
+from backend.text_normalize import (
+    expand_replacement_span,
+    find_best_positions,
+    is_partial_match,
+    might_contain_quote,
+)
 
 
 @dataclass
@@ -145,8 +150,52 @@ class DocxHandler:
         return ""
 
     def preview_replace(
-        self, plain_text: str, vocalized_text: str, source: str, match_index: int = 0
+        self,
+        plain_text: str,
+        vocalized_text: str,
+        source: str,
+        match_index: int = 0,
+        paragraph_index: int | None = None,
+        start: int | None = None,
+        end: int | None = None,
     ) -> dict:
+        try:
+            replacement = build_replacement_text(
+                vocalized_text, source, plain_text
+            )
+        except ReplacementBuildError as exc:
+            return {
+                "found": False,
+                "before": "",
+                "after": "",
+                "matches": [],
+                "error": str(exc),
+            }
+
+        manual = self._manual_match(paragraph_index, start, end)
+        if manual is not None:
+            before = self._text_at_match(manual)
+            after = before[: manual.start] + replacement + before[manual.end :]
+            return {
+                "found": True,
+                "before": before,
+                "after": after,
+                "matched_text": manual.matched_text,
+                "replacement_text": replacement,
+                "is_partial": False,
+                "is_manual": True,
+                "paragraph_index": manual.paragraph_index,
+                "match_index": 0,
+                "total_matches": 1,
+                "matches": [
+                    {
+                        "paragraph_index": manual.paragraph_index,
+                        "matched_text": manual.matched_text,
+                        "context": before[:200],
+                    }
+                ],
+            }
+
         matches = self.locate_quote(plain_text)
         if not matches:
             return {
@@ -154,7 +203,9 @@ class DocxHandler:
                 "before": "",
                 "after": "",
                 "matches": [],
-                "error": "לא נמצא במסמך",
+                "error": (
+                    "לא נמצא במסמך — סמני את הקטע במסמך ולחצי שוב על «החלף»"
+                ),
             }
 
         if match_index >= len(matches):
@@ -162,11 +213,10 @@ class DocxHandler:
 
         match = matches[match_index]
         before = self._text_at_match(match)
-        start, end = self._adjust_match_span(before, match.start, match.end)
-        replacement = build_replacement_text(
-            vocalized_text, source, plain_text
+        adj_start, adj_end = self._adjust_match_span(
+            before, match.start, match.end
         )
-        after = before[:start] + replacement + before[end:]
+        after = before[:adj_start] + replacement + before[adj_end:]
         partial = is_partial_match(match.matched_text, plain_text)
 
         return {
@@ -176,6 +226,7 @@ class DocxHandler:
             "matched_text": match.matched_text,
             "replacement_text": replacement,
             "is_partial": partial,
+            "is_manual": False,
             "paragraph_index": match.paragraph_index,
             "match_index": match_index,
             "total_matches": len(matches),
@@ -196,33 +247,84 @@ class DocxHandler:
         vocalized_text: str,
         source: str,
         match_index: int = 0,
+        paragraph_index: int | None = None,
+        start: int | None = None,
+        end: int | None = None,
     ) -> dict:
-        matches = self.locate_quote(plain_text)
-        if not matches:
-            return {
-                "success": False,
-                "error": "הציטוט לא נמצא במסמך — ייתכן הבדל בין הטקסט בטבלה ל-OCR",
-            }
+        try:
+            replacement = build_replacement_text(
+                vocalized_text, source, plain_text
+            )
+        except ReplacementBuildError as exc:
+            return {"success": False, "error": str(exc)}
 
-        if match_index >= len(matches):
-            match_index = 0
+        manual = self._manual_match(paragraph_index, start, end)
+        if manual is not None:
+            match = manual
+        else:
+            matches = self.locate_quote(plain_text)
+            if not matches:
+                return {
+                    "success": False,
+                    "error": (
+                        "הציטוט לא נמצא במסמך — סמני את הקטע במסמך "
+                        "ולחצי שוב על «החלף»"
+                    ),
+                }
+            if match_index >= len(matches):
+                match_index = 0
+            match = matches[match_index]
 
-        match = matches[match_index]
-        replacement = build_replacement_text(
-            vocalized_text, source, plain_text
+        applied = self._apply_replacement(
+            match,
+            replacement,
+            quote_id,
+            plain_text=plain_text,
+            adjust_span=True,
         )
-        applied = self._apply_replacement(match, replacement, quote_id)
         if not applied:
             return {"success": False, "error": "לא ניתן להחליף במיקום שנמצא"}
 
         self._invalidate_cache()
         self.dirty = True
+        updated_para = self._display_info(match.paragraph_index)
 
         return {
             "success": True,
             "paragraph_index": match.paragraph_index,
+            "replacement_text": replacement,
+            "paragraph_text": updated_para.text,
+            "is_manual": manual is not None,
             "dirty": True,
         }
+
+    def _manual_match(
+        self,
+        paragraph_index: int | None,
+        start: int | None,
+        end: int | None,
+    ) -> MatchLocation | None:
+        if paragraph_index is None or start is None or end is None:
+            return None
+        if start < 0 or end <= start:
+            return None
+        try:
+            display = self._display_info(paragraph_index)
+        except ValueError:
+            return None
+        text = display.text
+        if end > len(text):
+            return None
+        return MatchLocation(
+            paragraph_index=display.index,
+            start=start,
+            end=end,
+            matched_text=text[start:end],
+            source=display.source,
+            ref_index=display.ref_index,
+            table_index=display.table_index,
+            row_index=display.row_index,
+        )
 
     def _adjust_match_span(self, text: str, start: int, end: int) -> tuple[int, int]:
         """מרחיב את טווח ההחלפה כדי לכלול גרשיים יתומים או זנב ישן."""
@@ -244,14 +346,22 @@ class DocxHandler:
         return start, end
 
     def _apply_replacement(
-        self, match: MatchLocation, replacement: str, quote_id: int
+        self,
+        match: MatchLocation,
+        replacement: str,
+        quote_id: int,
+        plain_text: str = "",
+        adjust_span: bool = True,
     ) -> bool:
         if match.source == "paragraph" and match.ref_index is not None:
             para = self.document.paragraphs[match.ref_index]
             original_text = para.text
-            start, end = self._adjust_match_span(
-                original_text, match.start, match.end
+            start, end = match.start, match.end
+            start, end = expand_replacement_span(
+                original_text, start, end, plain_text
             )
+            if adjust_span:
+                start, end = self._adjust_match_span(original_text, start, end)
             new_text = original_text[:start] + replacement + original_text[end:]
             self._set_paragraph_text(para, new_text)
             self.undo_stack.append(
@@ -272,12 +382,23 @@ class DocxHandler:
             and match.table_index is not None
             and match.row_index is not None
         ):
-            return self._replace_in_table_row(match, replacement, quote_id)
+            return self._replace_in_table_row(
+                match,
+                replacement,
+                quote_id,
+                plain_text=plain_text,
+                adjust_span=adjust_span,
+            )
 
         return False
 
     def _replace_in_table_row(
-        self, match: MatchLocation, replacement: str, quote_id: int
+        self,
+        match: MatchLocation,
+        replacement: str,
+        quote_id: int,
+        plain_text: str = "",
+        adjust_span: bool = True,
     ) -> bool:
         assert match.table_index is not None
         assert match.row_index is not None
@@ -287,22 +408,31 @@ class DocxHandler:
         if not parts:
             return False
 
+        # הרחבה על טקסט השורה המלא (כמו בתצוגה) ואז מיפוי לתא
+        display_text = " | ".join(st for _, st in parts)
+        span_start, span_end = expand_replacement_span(
+            display_text, match.start, match.end, plain_text
+        )
+        if adjust_span:
+            span_start, span_end = self._adjust_match_span(
+                display_text, span_start, span_end
+            )
+
         offset = 0
         for cell_index, (cell, stripped) in enumerate(parts):
             if cell_index > 0:
                 offset += 3
             cell_start = offset
             cell_end = offset + len(stripped)
-            if cell_start <= match.start < cell_end:
-                local_start = match.start - cell_start
-                local_end = min(match.end - cell_start, len(stripped))
+            if cell_start <= span_start < cell_end:
+                local_start = span_start - cell_start
+                local_end = min(span_end - cell_start, len(stripped))
                 cell_text = cell.text
                 lead = cell_text.find(stripped)
                 if lead < 0:
                     lead = 0
                 abs_start = lead + local_start
                 abs_end = lead + local_end
-                abs_start, abs_end = self._adjust_match_span(cell_text, abs_start, abs_end)
                 original_text = cell_text
                 new_text = cell_text[:abs_start] + replacement + cell_text[abs_end:]
                 self._set_cell_text(cell, new_text)
@@ -387,6 +517,8 @@ class DocxHandler:
             tmp_path.unlink()
         self.document.save(str(tmp_path))
         tmp_path.replace(self.docx_path)
+        # טוען מחדש מהדיסק כדי שהמשך ההחלפות יעבוד על הקובץ השמור
+        self.document = Document(str(self.docx_path))
         self._invalidate_cache()
         self.dirty = False
         return {
@@ -398,11 +530,66 @@ class DocxHandler:
         }
 
     def _set_paragraph_text(self, paragraph, new_text: str) -> None:
-        element = paragraph._element
-        for child in list(element):
-            if child.tag.endswith("r"):
-                element.remove(child)
-        paragraph.add_run(new_text)
+        """מחליף תוכן פסקה תוך שמירת pPr והבטחת RTL לעברית."""
+        from copy import deepcopy
+
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        p = paragraph._element
+        pPr = p.find(qn("w:pPr"))
+
+        # שמירת עיצוב run ראשון (גופן וכו') לפני המחיקה
+        saved_rPr = None
+        for child in p.iterchildren():
+            if child.tag == qn("w:r"):
+                rPr = child.find(qn("w:rPr"))
+                if rPr is not None:
+                    saved_rPr = deepcopy(rPr)
+                break
+            if child.tag == qn("w:hyperlink"):
+                inner = child.find(qn("w:r"))
+                if inner is not None:
+                    rPr = inner.find(qn("w:rPr"))
+                    if rPr is not None:
+                        saved_rPr = deepcopy(rPr)
+                        break
+
+        for child in list(p):
+            if child is pPr:
+                continue
+            p.remove(child)
+
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            p.insert(0, pPr)
+
+        # כיוון פסקה מימין לשמאל
+        bidi = pPr.find(qn("w:bidi"))
+        if bidi is None:
+            pPr.append(OxmlElement("w:bidi"))
+
+        run = paragraph.add_run(new_text)
+        r = run._element
+        rPr = r.find(qn("w:rPr"))
+        if saved_rPr is not None:
+            if rPr is not None:
+                r.remove(rPr)
+            r.insert(0, saved_rPr)
+            rPr = saved_rPr
+        if rPr is None:
+            rPr = OxmlElement("w:rPr")
+            r.insert(0, rPr)
+
+        if rPr.find(qn("w:rtl")) is None:
+            rPr.append(OxmlElement("w:rtl"))
+
+        # סימון כיוון מפורש לטקסט מעורב (עברית + גרשיים/סוגריים)
+        cs = rPr.find(qn("w:cs"))
+        if cs is None:
+            # לא חובה; rtl מספיק בדרך כלל
+            pass
+
 
     def _set_cell_text(self, cell: _Cell, new_text: str) -> None:
         if cell.paragraphs:
