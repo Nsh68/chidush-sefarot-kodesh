@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import re
 import shutil
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.table import _Cell
 
 from backend.replacements import ReplacementBuildError, build_replacement_text
@@ -48,7 +52,8 @@ class UndoEntry:
     row_index: int | None
     cell_index: int | None
     original_text: str
-
+    # העתק של ילדי הפסקה (חוץ מ-pPr) לפני ההחלפה — לשחזור הערות שוליים בביטול
+    paragraph_body: list = field(default_factory=list)
 
 class DocxHandler:
     def __init__(self, docx_path: Path):
@@ -366,6 +371,7 @@ class DocxHandler:
         if match.source == "paragraph" and match.ref_index is not None:
             para = self.document.paragraphs[match.ref_index]
             original_text = para.text
+            paragraph_body = self._snapshot_paragraph_body(para)
             start, end = match.start, match.end
             start, end = expand_replacement_span(
                 original_text, start, end, plain_text
@@ -373,7 +379,17 @@ class DocxHandler:
             if adjust_span:
                 start, end = self._adjust_match_span(original_text, start, end)
             new_text = original_text[:start] + replacement + original_text[end:]
-            self._set_paragraph_text(para, new_text)
+            note_refs = self._extract_note_refs(para)
+            note_refs = [
+                (
+                    self._map_note_offset_through_replace(
+                        off, start, end, len(replacement)
+                    ),
+                    el,
+                )
+                for off, el in note_refs
+            ]
+            self._set_paragraph_text(para, new_text, note_refs=note_refs)
             self.undo_stack.append(
                 UndoEntry(
                     quote_id=quote_id,
@@ -383,6 +399,7 @@ class DocxHandler:
                     row_index=None,
                     cell_index=None,
                     original_text=original_text,
+                    paragraph_body=paragraph_body,
                 )
             )
             return True
@@ -445,6 +462,10 @@ class DocxHandler:
                 abs_end = lead + local_end
                 original_text = cell_text
                 new_text = cell_text[:abs_start] + replacement + cell_text[abs_end:]
+                first_para = cell.paragraphs[0] if cell.paragraphs else None
+                paragraph_body = (
+                    self._snapshot_paragraph_body(first_para) if first_para else []
+                )
                 self._set_cell_text(cell, new_text)
                 self.undo_stack.append(
                     UndoEntry(
@@ -455,6 +476,7 @@ class DocxHandler:
                         row_index=match.row_index,
                         cell_index=cell_index,
                         original_text=original_text,
+                        paragraph_body=paragraph_body,
                     )
                 )
                 return True
@@ -498,6 +520,154 @@ class DocxHandler:
             "text": updated.text,
         }
 
+    def merge_with_next(
+        self,
+        display_index: int,
+        first_text: str | None = None,
+        second_text: str | None = None,
+    ) -> dict:
+        """מאחד פסקת תצוגה עם הפסקה הבאה (לחיצת Delete בסוף פסקה)."""
+        try:
+            first = self._display_info(display_index)
+            second = self._display_info(display_index + 1)
+        except ValueError:
+            return {"success": False, "error": "אין פסקה הבאה לאיחוד"}
+
+        if first.source != "paragraph" or second.source != "paragraph":
+            return {
+                "success": False,
+                "error": "איחוד פסקאות נתמך בין פסקאות טקסט רגילות (לא שורות טבלה)",
+            }
+        if first.ref_index is None or second.ref_index is None:
+            return {"success": False, "error": "לא ניתן לאחד פסקאות אלה"}
+        if second.ref_index <= first.ref_index:
+            return {"success": False, "error": "סדר פסקאות לא תקין"}
+
+        para_a = self.document.paragraphs[first.ref_index]
+        para_b = self.document.paragraphs[second.ref_index]
+
+        text_a = (
+            first_text
+            if first_text is not None
+            else para_a.text
+        ).replace("\r\n", "\n").replace("\r", "\n")
+        text_b = (
+            second_text
+            if second_text is not None
+            else para_b.text
+        ).replace("\r\n", "\n").replace("\r", "\n")
+
+        notes_a = self._extract_note_refs(para_a)
+        # אם הטקסט מה-DOM שונה — ממפים מחדש
+        if text_a != para_a.text and notes_a:
+            notes_a = [
+                (self._map_char_offset(para_a.text, text_a, off), el)
+                for off, el in notes_a
+            ]
+        notes_b = self._extract_note_refs(para_b)
+        if text_b != para_b.text and notes_b:
+            notes_b = [
+                (self._map_char_offset(para_b.text, text_b, off), el)
+                for off, el in notes_b
+            ]
+        notes_b = [(off + len(text_a), el) for off, el in notes_b]
+
+        combined = text_a + text_b
+        self._set_paragraph_text(para_a, combined, note_refs=notes_a + notes_b)
+
+        # מוחקים פסקאות ריקות ביניהן ואת הפסקה השנייה
+        for idx in range(second.ref_index, first.ref_index, -1):
+            el = self.document.paragraphs[idx]._element
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
+
+        self._invalidate_cache()
+        self.dirty = True
+        paragraphs = self.get_paragraphs()
+        return {
+            "success": True,
+            "paragraph_index": display_index,
+            "caret_offset": len(text_a),
+            "paragraphs": [
+                {"index": p.index, "text": p.text, "source": p.source}
+                for p in paragraphs
+            ],
+        }
+
+    def split_paragraph(
+        self,
+        display_index: int,
+        offset: int,
+        text: str | None = None,
+    ) -> dict:
+        """מפצל פסקה באופסט נתון (לחיצת Enter)."""
+        try:
+            info = self._display_info(display_index)
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+
+        if info.source != "paragraph" or info.ref_index is None:
+            return {
+                "success": False,
+                "error": "פיצול נתמך בפסקאות טקסט רגילות בלבד",
+            }
+
+        para = self.document.paragraphs[info.ref_index]
+        current = (
+            text if text is not None else para.text
+        ).replace("\r\n", "\n").replace("\r", "\n")
+        if offset < 0 or offset > len(current):
+            return {"success": False, "error": "מיקום פיצול לא תקין"}
+
+        left = current[:offset]
+        right = current[offset:]
+        notes = self._extract_note_refs(para)
+        if current != para.text and notes:
+            notes = [
+                (self._map_char_offset(para.text, current, off), el)
+                for off, el in notes
+            ]
+        notes_left = [(off, el) for off, el in notes if off <= offset]
+        notes_right = [
+            (max(0, off - offset), el) for off, el in notes if off > offset
+        ]
+
+        self._set_paragraph_text(para, left, note_refs=notes_left)
+
+        # יוצרים פסקה חדשה אחרי הנוכחית
+        new_p = OxmlElement("w:p")
+        pPr = para._element.find(qn("w:pPr"))
+        if pPr is not None:
+            new_p.insert(0, deepcopy(pPr))
+        para._element.addnext(new_p)
+
+        # ממלאים את הפסקה החדשה דרך python-docx
+        self._invalidate_cache()
+        # אחרי שינוי XML מחדשים את כתובת הפסקה החדשה
+        new_para = None
+        for candidate in self.document.paragraphs:
+            if candidate._element is new_p:
+                new_para = candidate
+                break
+        if new_para is None:
+            return {"success": False, "error": "יצירת פסקה חדשה נכשלה"}
+
+        self._set_paragraph_text(new_para, right, note_refs=notes_right)
+        self._invalidate_cache()
+        self.dirty = True
+        paragraphs = self.get_paragraphs()
+        return {
+            "success": True,
+            "paragraph_index": display_index,
+            "new_paragraph_index": display_index + 1,
+            "caret_offset": 0,
+            "paragraphs": [
+                {"index": p.index, "text": p.text, "source": p.source}
+                for p in paragraphs
+            ],
+        }
+
     def _set_table_row_text(
         self, table_index: int, row_index: int, new_text: str
     ) -> None:
@@ -539,15 +709,25 @@ class DocxHandler:
             "docx_name": self.docx_path.name,
         }
 
-    def _set_paragraph_text(self, paragraph, new_text: str) -> None:
-        """מחליף תוכן פסקה תוך שמירת pPr והבטחת RTL לעברית."""
-        from copy import deepcopy
-
-        from docx.oxml import OxmlElement
-        from docx.oxml.ns import qn
-
+    def _set_paragraph_text(
+        self,
+        paragraph,
+        new_text: str,
+        *,
+        note_refs: list[tuple[int, object]] | None = None,
+    ) -> None:
+        """מחליף תוכן פסקה תוך שמירת pPr, RTL, והפניות להערות שוליים/סוף."""
         p = paragraph._element
         pPr = p.find(qn("w:pPr"))
+        old_text = paragraph.text
+
+        if note_refs is None:
+            note_refs = self._extract_note_refs(paragraph)
+            if note_refs and old_text != new_text:
+                note_refs = [
+                    (self._map_char_offset(old_text, new_text, off), el)
+                    for off, el in note_refs
+                ]
 
         # שמירת עיצוב run ראשון (גופן וכו') לפני המחיקה
         saved_rPr = None
@@ -574,32 +754,142 @@ class DocxHandler:
             pPr = OxmlElement("w:pPr")
             p.insert(0, pPr)
 
-        # כיוון פסקה מימין לשמאל
-        bidi = pPr.find(qn("w:bidi"))
-        if bidi is None:
+        if pPr.find(qn("w:bidi")) is None:
             pPr.append(OxmlElement("w:bidi"))
 
-        run = paragraph.add_run(new_text)
-        r = run._element
-        rPr = r.find(qn("w:rPr"))
-        if saved_rPr is not None:
-            if rPr is not None:
-                r.remove(rPr)
-            r.insert(0, saved_rPr)
-            rPr = saved_rPr
-        if rPr is None:
-            rPr = OxmlElement("w:rPr")
-            r.insert(0, rPr)
+        # מיון הערות לפי מיקום; כמה הערות באותו אופסט נשמרות בסדר המקורי
+        placed: list[tuple[int, int, object]] = []
+        for order, (off, el) in enumerate(note_refs or []):
+            clamped = max(0, min(int(off), len(new_text)))
+            placed.append((clamped, order, el))
+        placed.sort(key=lambda t: (t[0], t[1]))
 
-        if rPr.find(qn("w:rtl")) is None:
-            rPr.append(OxmlElement("w:rtl"))
+        def add_text_run(text_chunk: str) -> None:
+            if not text_chunk:
+                return
+            run = paragraph.add_run(text_chunk)
+            r = run._element
+            rPr = r.find(qn("w:rPr"))
+            if saved_rPr is not None:
+                if rPr is not None:
+                    r.remove(rPr)
+                r.insert(0, deepcopy(saved_rPr))
+                rPr = r.find(qn("w:rPr"))
+            if rPr is None:
+                rPr = OxmlElement("w:rPr")
+                r.insert(0, rPr)
+            if rPr.find(qn("w:rtl")) is None:
+                rPr.append(OxmlElement("w:rtl"))
 
-        # סימון כיוון מפורש לטקסט מעורב (עברית + גרשיים/סוגריים)
-        cs = rPr.find(qn("w:cs"))
-        if cs is None:
-            # לא חובה; rtl מספיק בדרך כלל
-            pass
+        cursor = 0
+        for offset, _, note_el in placed:
+            if offset > cursor:
+                add_text_run(new_text[cursor:offset])
+                cursor = offset
+            p.append(deepcopy(note_el))
+        if cursor < len(new_text):
+            add_text_run(new_text[cursor:])
+        elif not new_text and not placed:
+            add_text_run("")
 
+    @staticmethod
+    def _snapshot_paragraph_body(paragraph) -> list:
+        p = paragraph._element
+        pPr = p.find(qn("w:pPr"))
+        return [deepcopy(child) for child in list(p) if child is not pPr]
+
+    def _restore_paragraph_body(self, paragraph, body_children: list) -> None:
+        p = paragraph._element
+        pPr = p.find(qn("w:pPr"))
+        for child in list(p):
+            if child is pPr:
+                continue
+            p.remove(child)
+        for child in body_children:
+            p.append(deepcopy(child))
+
+    @staticmethod
+    def _run_contains_note_ref(run_el) -> bool:
+        for el in run_el.iter():
+            tag = el.tag
+            if tag in (qn("w:footnoteReference"), qn("w:endnoteReference")):
+                return True
+        return False
+
+    def _extract_note_refs(self, paragraph) -> list[tuple[int, object]]:
+        """מחלץ הפניות להערות עם מיקום תו בטקסט הנראה (para.text)."""
+        p = paragraph._element
+        notes: list[tuple[int, object]] = []
+        char_count = 0
+
+        def walk(parent) -> None:
+            nonlocal char_count
+            for child in parent:
+                tag = child.tag
+                if tag == qn("w:r"):
+                    if self._run_contains_note_ref(child):
+                        notes.append((char_count, deepcopy(child)))
+                    else:
+                        for t in child.findall(".//" + qn("w:t")):
+                            if t.text:
+                                char_count += len(t.text)
+                            if t.tail:
+                                char_count += len(t.tail)
+                elif tag == qn("w:hyperlink"):
+                    walk(child)
+                elif tag in (qn("w:footnoteReference"), qn("w:endnoteReference")):
+                    # לא צפוי ישירות תחת פסקה, אבל ליתר ביטחון
+                    notes.append((char_count, deepcopy(child)))
+
+        walk(p)
+        return notes
+
+    @staticmethod
+    def _map_note_offset_through_replace(
+        offset: int, start: int, end: int, replacement_len: int
+    ) -> int:
+        if offset <= start:
+            return offset
+        if offset >= end:
+            return offset - (end - start) + replacement_len
+        # הערה בתוך הקטע שהוחלף — מצמידים לסוף הטקסט החדש
+        return start + replacement_len
+
+    @staticmethod
+    def _map_char_offset(old: str, new: str, offset: int) -> int:
+        """מיפוי אופסט תו מטקסט ישן לחדש (לעריכה ידנית)."""
+        if offset <= 0:
+            return 0
+        if not old:
+            return min(offset, len(new))
+        if old == new:
+            return min(offset, len(new))
+        if offset >= len(old):
+            return len(new)
+
+        mapped = len(new)
+        for tag, i1, i2, j1, j2 in SequenceMatcher(
+            None, old, new, autojunk=False
+        ).get_opcodes():
+            if offset < i1:
+                mapped = j1
+                break
+            if offset <= i2:
+                if tag == "equal":
+                    mapped = j1 + (offset - i1)
+                elif tag == "replace":
+                    if i2 == i1:
+                        mapped = j1
+                    elif offset == i2:
+                        mapped = j2
+                    else:
+                        frac = (offset - i1) / (i2 - i1)
+                        mapped = j1 + int(frac * (j2 - j1))
+                else:  # delete
+                    mapped = j1 if offset < i2 else j2
+                break
+            mapped = j2
+        return max(0, min(mapped, len(new)))
 
     def _set_cell_text(self, cell: _Cell, new_text: str) -> None:
         if cell.paragraphs:
@@ -616,7 +906,10 @@ class DocxHandler:
         entry = self.undo_stack.pop()
         if entry.source == "paragraph" and entry.ref_index is not None:
             para = self.document.paragraphs[entry.ref_index]
-            self._set_paragraph_text(para, entry.original_text)
+            if entry.paragraph_body:
+                self._restore_paragraph_body(para, entry.paragraph_body)
+            else:
+                self._set_paragraph_text(para, entry.original_text)
         elif (
             entry.source == "table"
             and entry.table_index is not None
@@ -626,7 +919,15 @@ class DocxHandler:
             row = self.document.tables[entry.table_index].rows[entry.row_index]
             parts = self._table_row_parts(row)
             if entry.cell_index < len(parts):
-                self._set_cell_text(parts[entry.cell_index][0], entry.original_text)
+                cell = parts[entry.cell_index][0]
+                if entry.paragraph_body and cell.paragraphs:
+                    self._restore_paragraph_body(
+                        cell.paragraphs[0], entry.paragraph_body
+                    )
+                    for para in cell.paragraphs[1:]:
+                        self._set_paragraph_text(para, "")
+                else:
+                    self._set_cell_text(cell, entry.original_text)
 
         self._invalidate_cache()
         self.dirty = True

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@400;500;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=18" />
+  <link rel="stylesheet" href="/static/styles.css?v=23" />
 </head>
 <body>
   <header class="top-bar">
@@ -30,12 +30,19 @@
       <button id="download-btn" class="btn btn-secondary" disabled>הורד Word</button>
       <button id="undo-btn" class="btn btn-secondary" disabled title="Ctrl+Z">בטל (Ctrl+Z)</button>
     </div>
-    <div id="status-bar" class="status-bar">לחצי «קובץ Word» לבחירת המסמך, קובץ ציטוטים Excel, ואופציונלית PDF סרוק</div>
+    <div id="status-bar" class="status-bar">בחרי Word, Excel ו/או PDF — כל קובץ נטען בנפרד · X סוגר חלון</div>
   </header>
 
   <main class="workspace" id="workspace">
-    <section class="panel panel-doc" id="doc-panel">
-      <h2 class="panel-title">המסמך <span class="panel-subtitle">— עריכה ישירה</span></h2>
+    <div id="workspace-empty" class="workspace-empty hidden">
+      <p>כל החלונות סגורים. בחרי קובץ מהסרגל למעלה כדי לפתוח את החלון המתאים.</p>
+    </div>
+
+    <section class="panel panel-doc" id="doc-panel" data-panel="doc">
+      <h2 class="panel-title">
+        <span class="panel-title-text">המסמך <span class="panel-subtitle">— עריכה ישירה · העבירי עכבר לסימון ב־PDF</span></span>
+        <button type="button" class="panel-close-btn" data-close-panel="doc" title="סגרי חלון המסמך" aria-label="סגרי חלון המסמך">×</button>
+      </h2>
       <div class="doc-wrapper">
         <div id="proposal-banner" class="proposal-banner hidden" aria-live="polite">
           <div class="proposal-banner-label">מוצע להחלפה במסמך:</div>
@@ -43,33 +50,42 @@
           <div class="proposal-banner-hint">אפשר לסמן ידנית קטע אחר במסמך ואז ללחוץ «החלף»</div>
         </div>
         <div id="doc-content" class="doc-content">
-          <p class="placeholder">בחרי את קובץ ה-Word וקובץ הציטוטים למעלה</p>
+          <p class="placeholder">בחרי קובץ Word למעלה (נטען מיד, גם בלי Excel)</p>
         </div>
       </div>
     </section>
 
-    <div class="panel-divider"></div>
+    <div class="panel-divider" id="pdf-divider" data-divider-before="pdf"></div>
 
-    <section class="panel panel-pdf panel-pdf--empty" id="pdf-panel">
-      <h2 class="panel-title">PDF סרוק <span class="panel-subtitle" id="pdf-title-name"></span></h2>
+    <section class="panel panel-pdf panel-pdf--empty" id="pdf-panel" data-panel="pdf">
+      <h2 class="panel-title">
+        <span class="panel-title-text">PDF סרוק <span class="panel-subtitle" id="pdf-title-name"></span></span>
+        <button type="button" class="panel-close-btn" data-close-panel="pdf" title="סגרי חלון PDF" aria-label="סגרי חלון PDF">×</button>
+      </h2>
       <div class="pdf-toolbar">
+        <button type="button" class="btn btn-secondary btn-sm" id="pdf-reset-align-btn" disabled title="מאפס את ההזזה הידנית של מסגרת הסימון">
+          איפוס יישור
+        </button>
         <button type="button" class="btn btn-secondary btn-sm" id="pdf-clear-btn" disabled>הסר PDF</button>
       </div>
       <div class="pdf-wrapper">
         <div id="pdf-placeholder" class="pdf-placeholder">
           <p>בחרי PDF סרוק מהסרגל למעלה — יוצג כאן להשוואה מול המסמך</p>
         </div>
-        <iframe id="pdf-frame" class="pdf-frame hidden" title="PDF סרוק"></iframe>
+        <div id="pdf-pages" class="pdf-pages hidden"></div>
       </div>
     </section>
 
-    <div class="panel-divider"></div>
+    <div class="panel-divider" id="quotes-divider" data-divider-before="quotes"></div>
 
-    <section class="panel panel-quotes" id="quotes-panel">
-      <h2 class="panel-title">טבלת ציטוטים</h2>
+    <section class="panel panel-quotes" id="quotes-panel" data-panel="quotes">
+      <h2 class="panel-title">
+        <span class="panel-title-text">טבלת ציטוטים</span>
+        <button type="button" class="panel-close-btn" data-close-panel="quotes" title="סגרי חלון ציטוטים" aria-label="סגרי חלון ציטוטים">×</button>
+      </h2>
       <input type="search" id="search-input" class="search-input" placeholder="חיפוש בטבלה..." disabled />
       <div id="quotes-list" class="quotes-list">
-        <p class="placeholder">בחרי את שני הקבצים למעלה — הציטוטים יוצגו כאן</p>
+        <p class="placeholder">בחרי קובץ ציטוטים Excel למעלה (נטען בנפרד מ־Word)</p>
       </div>
     </section>
   </main>
@@ -80,6 +96,6 @@
   </footer>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=26"></script>
+  <script src="/static/app.js?v=35"></script>
 </body>
 </html>

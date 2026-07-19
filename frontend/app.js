@@ -1,12 +1,16 @@
 const state = {
   loaded: false,
-  loading: false,
+  quotesLoaded: false,
+  loadingDocx: false,
+  loadingQuotes: false,
   quotes: [],
   paragraphs: [],
   selectedQuoteId: null,
   currentMatches: [],
   docxFile: null,
   quotesFile: null,
+  docxName: "",
+  quotesName: "",
   dirty: false,
   hoverTimer: null,
   locateRequestId: 0,
@@ -28,11 +32,31 @@ const state = {
   lastReplacement: null,
   pdfUrl: null,
   pdfName: "",
+  pdfFile: null,
+  pdfjsLib: null,
+  pdfDoc: null,
+  pdfPageMetrics: [],
+  pdfTotalHeight: 0,
+  pdfRenderToken: 0,
+  pdfSyncParaEl: null,
+  pdfLastRatio: 0,
+  pdfSyncOffsetY: 0,
+  pdfDragging: false,
+  pdfOffsetStorageKey: "",
+  panels: {
+    doc: true,
+    pdf: true,
+    quotes: true,
+  },
 };
 
 const SCROLL_DURATION_MS = 500;
 const SCROLL_COOLDOWN_MS = 250;
 const HOVER_DELAY_MS = 280;
+const PDF_LINES_AROUND = 2;
+const PDF_ASSUMED_LINES_PER_PAGE = 42;
+const PDF_HIGHLIGHT_FRACTION =
+  (PDF_LINES_AROUND * 2 + 1) / PDF_ASSUMED_LINES_PER_PAGE;
 
 function setDirty(isDirty) {
   state.dirty = isDirty;
@@ -48,11 +72,18 @@ const docxPickBtn = $("#docx-pick-btn");
 const docxInput = $("#docx-input");
 const quotesInput = $("#quotes-input");
 const pdfInput = $("#pdf-input");
-const pdfFrame = $("#pdf-frame");
+const pdfPages = $("#pdf-pages");
 const pdfPlaceholder = $("#pdf-placeholder");
 const pdfPanel = $("#pdf-panel");
 const pdfClearBtn = $("#pdf-clear-btn");
+const pdfResetAlignBtn = $("#pdf-reset-align-btn");
 const pdfTitleName = $("#pdf-title-name");
+const workspace = $("#workspace");
+const workspaceEmpty = $("#workspace-empty");
+const docPanel = $("#doc-panel");
+const quotesPanel = $("#quotes-panel");
+const pdfDivider = $("#pdf-divider");
+const quotesDivider = $("#quotes-divider");
 const undoBtn = $("#undo-btn");
 const saveBtn = $("#save-btn");
 const saveBtnSticky = $("#save-btn-sticky");
@@ -90,80 +121,117 @@ async function api(path, options = {}) {
   return data;
 }
 
-async function loadFiles() {
-  if (!state.docxFile || !state.quotesFile || state.loading) return;
-  state.loading = true;
+function updateStatusBar() {
+  const parts = [];
+  if (state.loaded && state.docxName) {
+    parts.push(`${state.docxName} (${state.paragraphs.length} פסקאות)`);
+  }
+  if (state.quotesLoaded && state.quotesName) {
+    parts.push(`${state.quotesName} (${state.quotes.length} ציטוטים)`);
+  }
+  if (state.pdfName) {
+    parts.push(`PDF: ${state.pdfName}`);
+  }
+  if (!parts.length) {
+    statusBar.textContent =
+      "בחרי Word, Excel ו/או PDF — כל קובץ נטען בנפרד";
+    state.statusMessage = statusBar.textContent;
+    return;
+  }
+  statusBar.textContent = parts.join(" | ");
+  state.statusMessage = statusBar.textContent;
+}
+
+async function loadDocxOnly() {
+  if (!state.docxFile || state.loadingDocx) return;
+  state.loadingDocx = true;
   const form = new FormData();
   form.append("docx", state.docxFile);
+  try {
+    statusBar.textContent = "טוען Word...";
+    const result = await api("/load-docx", { method: "POST", body: form });
+    state.loaded = true;
+    state.docxName = result.docx_name || state.docxFile.name;
+    state.paragraphs = result.paragraphs || [];
+    state.selectedQuoteId = null;
+    state.currentMatches = [];
+    setPanelOpen("doc", true);
+    await renderDocument();
+
+    undoBtn.disabled = false;
+    downloadBtn.disabled = false;
+    setDirty(false);
+    updateStatusBar();
+
+    if (state.pdfFile) {
+      uploadPdfToSession(state.pdfFile);
+    }
+
+    const paraCount = result.paragraph_count ?? state.paragraphs.length;
+    if (paraCount === 0) {
+      showToast("המסמך נטען אך לא נמצא טקסט");
+    } else {
+      const saveHint = state.docxFileHandle
+        ? " — שמירה תעדכן את קובץ ה-Word המקורי"
+        : "";
+      showToast(`Word נטען${saveHint}`);
+    }
+  } catch (e) {
+    statusBar.textContent = "שגיאה בטעינת Word";
+    showToast(e.message);
+  } finally {
+    state.loadingDocx = false;
+  }
+}
+
+async function loadQuotesOnly() {
+  if (!state.quotesFile || state.loadingQuotes) return;
+  state.loadingQuotes = true;
+  const form = new FormData();
   form.append("quotes_file", state.quotesFile);
   try {
-    statusBar.textContent = "טוען קבצים...";
-    const result = await api("/load", { method: "POST", body: form });
-    state.loaded = true;
-    state.paragraphs = result.paragraphs || [];
+    statusBar.textContent = "טוען ציטוטים...";
+    const result = await api("/load-quotes", { method: "POST", body: form });
+    state.quotesLoaded = true;
+    state.quotesName = result.quotes_name || state.quotesFile.name;
     state.quotes = result.quotes || [];
     state.selectedQuoteId = null;
     state.currentMatches = [];
-    await renderDocument();
+    setPanelOpen("quotes", true);
     renderQuotes();
 
-    const paraCount = result.paragraph_count ?? state.paragraphs.length;
-    const quoteCount = result.quote_count ?? state.quotes.length;
-    const readyCount = result.ready_count ?? state.quotes.filter((q) => !q.replace_error).length;
-    const invalidCount = result.invalid_count ?? quoteCount - readyCount;
-    const readyPart =
-      invalidCount > 0
-        ? ` — ${readyCount} מוכנים להחלפה, ${invalidCount} חסרים ניקוד`
-        : "";
-    statusBar.textContent = `${result.docx_name} | ${result.quotes_name} — ${paraCount} פסקאות, ${quoteCount} ציטוטים${readyPart}`;
-    state.statusMessage = statusBar.textContent;
-
-    undoBtn.disabled = false;
     searchInput.disabled = false;
-    downloadBtn.disabled = false;
-    setDirty(false);
+    updateStatusBar();
 
-    if (paraCount === 0) {
-      showToast("המסמך נטען אך לא נמצא טקסט");
-    } else if (quoteCount === 0) {
-      showToast('לא נמצאו ציטוטים — בדקי את שמות העמודות בקובץ');
+    const quoteCount = result.quote_count ?? state.quotes.length;
+    const readyCount =
+      result.ready_count ?? state.quotes.filter((q) => !q.replace_error).length;
+    const invalidCount = result.invalid_count ?? quoteCount - readyCount;
+
+    if (quoteCount === 0) {
+      showToast("לא נמצאו ציטוטים — בדקי את שמות העמודות בקובץ");
     } else if (invalidCount > 0) {
       showToast(
         `${readyCount} ציטוטים מוכנים להחלפה. ${invalidCount} שורות חסרות ניקוד בעמודת «טקסט_מנוקד» — מסומנות באדום.`,
         6000
       );
     } else {
-      const saveHint = state.docxFileHandle
-        ? " — שמירה תעדכן את קובץ ה-Word המקורי"
-        : "";
-      showToast(`הקבצים נטענו${saveHint}`);
+      showToast(`נטענו ${quoteCount} ציטוטים`);
     }
   } catch (e) {
-    statusBar.textContent = "שגיאה בטעינה";
+    statusBar.textContent = "שגיאה בטעינת ציטוטים";
     showToast(e.message);
   } finally {
-    state.loading = false;
-  }
-}
-
-function onFileChange() {
-  if (state.docxFile && state.quotesFile) {
-    loadFiles();
-  } else {
-    const parts = [];
-    if (state.docxFile) parts.push(state.docxFile.name);
-    if (state.quotesFile) parts.push(state.quotesFile.name);
-    statusBar.textContent = parts.length
-      ? `נבחר: ${parts.join(" + ")} — בחרי את הקובץ השני`
-      : "בחרי קובץ Word וקובץ ציטוטים";
+    state.loadingQuotes = false;
   }
 }
 
 docxInput.addEventListener("change", () => {
   state.docxFile = docxInput.files[0] || null;
-  if (state.docxFile) state.docxFileHandle = null;
-  state.loaded = false;
-  onFileChange();
+  if (state.docxFile) {
+    state.docxFileHandle = null;
+    loadDocxOnly();
+  }
 });
 
 async function pickDocxFile() {
@@ -182,8 +250,7 @@ async function pickDocxFile() {
       });
       state.docxFileHandle = handle;
       state.docxFile = await handle.getFile();
-      state.loaded = false;
-      onFileChange();
+      loadDocxOnly();
       return;
     } catch (e) {
       if (e.name === "AbortError") return;
@@ -214,40 +281,513 @@ async function writeBlobToHandle(handle, blob) {
 
 quotesInput.addEventListener("change", () => {
   state.quotesFile = quotesInput.files[0] || null;
-  state.loaded = false;
-  onFileChange();
+  if (state.quotesFile) loadQuotesOnly();
 });
 
 function clearPdfViewer() {
+  state.pdfRenderToken += 1;
   if (state.pdfUrl) {
     URL.revokeObjectURL(state.pdfUrl);
   }
   state.pdfUrl = null;
   state.pdfName = "";
-  if (pdfFrame) {
-    pdfFrame.src = "";
-    pdfFrame.classList.add("hidden");
+  state.pdfDoc = null;
+  state.pdfPageMetrics = [];
+  state.pdfTotalHeight = 0;
+  if (state.pdfSyncParaEl) {
+    state.pdfSyncParaEl.classList.remove("pdf-sync-active");
+    state.pdfSyncParaEl = null;
+  }
+  if (pdfPages) {
+    pdfPages.innerHTML = "";
+    pdfPages.classList.add("hidden");
   }
   if (pdfPlaceholder) pdfPlaceholder.classList.remove("hidden");
   if (pdfPanel) pdfPanel.classList.add("panel-pdf--empty");
   if (pdfClearBtn) pdfClearBtn.disabled = true;
+  if (pdfResetAlignBtn) pdfResetAlignBtn.disabled = true;
   if (pdfTitleName) pdfTitleName.textContent = "";
+  state.pdfSyncOffsetY = 0;
+  state.pdfOffsetStorageKey = "";
+  state.pdfLastRatio = 0;
+  if (typeof updateStatusBar === "function") updateStatusBar();
 }
 
-function loadPdfFile(file) {
+async function uploadPdfToSession(file) {
+  if (!file) return;
+  const form = new FormData();
+  form.append("pdf", file);
+  try {
+    await api("/pdf", { method: "POST", body: form });
+  } catch (e) {
+    showToast(`PDF הוצג מקומית, אך לא נשמר לסשן: ${e.message}`);
+  }
+}
+
+async function clearPdfFromSession() {
+  try {
+    await api("/pdf", { method: "DELETE" });
+  } catch {
+    /* ignore — אולי לא היה PDF בסשן */
+  }
+}
+
+async function ensurePdfJs() {
+  if (state.pdfjsLib) return state.pdfjsLib;
+  const pdfjsLib = await import(
+    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs"
+  );
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs";
+  state.pdfjsLib = pdfjsLib;
+  return pdfjsLib;
+}
+
+async function renderPdfPages(pdf) {
+  if (!pdfPages) return;
+  const token = ++state.pdfRenderToken;
+  pdfPages.innerHTML = "";
+  state.pdfPageMetrics = [];
+  state.pdfTotalHeight = 0;
+
+  const containerWidth = Math.max(280, pdfPages.clientWidth - 24);
+
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    if (token !== state.pdfRenderToken) return;
+    const page = await pdf.getPage(pageNum);
+    const unscaled = page.getViewport({ scale: 1 });
+    const scale = containerWidth / unscaled.width;
+    const viewport = page.getViewport({ scale });
+
+    const wrap = document.createElement("div");
+    wrap.className = "pdf-page";
+    wrap.dataset.page = String(pageNum);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    const ctx = canvas.getContext("2d");
+
+    const highlightEl = document.createElement("div");
+    highlightEl.className = "pdf-highlight";
+    highlightEl.setAttribute("aria-hidden", "true");
+
+    wrap.appendChild(canvas);
+    wrap.appendChild(highlightEl);
+    pdfPages.appendChild(wrap);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    if (token !== state.pdfRenderToken) return;
+
+    state.pdfPageMetrics.push({
+      pageNum,
+      height: viewport.height,
+      wrap,
+      highlightEl,
+    });
+    state.pdfTotalHeight += viewport.height;
+    bindPdfHighlightDrag(highlightEl);
+  }
+
+  if (state.pdfDoc && Number.isFinite(state.pdfLastRatio)) {
+    updatePdfHighlightFromProgress(state.pdfLastRatio, { forceCenter: true });
+  }
+}
+
+async function loadPdfFromBlob(blob, name) {
+  const pdfjsLib = await ensurePdfJs();
+  const data = new Uint8Array(await blob.arrayBuffer());
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  state.pdfDoc = pdf;
+  state.pdfName = name || "סריקה.pdf";
+  state.pdfOffsetStorageKey = `pdfSyncOffsetV2:${state.pdfName}:${data.byteLength}`;
+  state.pdfSyncOffsetY = loadPdfSyncOffset(state.pdfOffsetStorageKey);
+  if (pdfTitleName) pdfTitleName.textContent = `— ${state.pdfName}`;
+  if (pdfPlaceholder) pdfPlaceholder.classList.add("hidden");
+  if (pdfPages) pdfPages.classList.remove("hidden");
+  if (pdfPanel) pdfPanel.classList.remove("panel-pdf--empty");
+  if (pdfClearBtn) pdfClearBtn.disabled = false;
+  if (pdfResetAlignBtn) pdfResetAlignBtn.disabled = false;
+  await renderPdfPages(pdf);
+}
+
+async function loadPdfFile(file) {
   if (!file) return;
   clearPdfViewer();
   state.pdfUrl = URL.createObjectURL(file);
-  state.pdfName = file.name || "סריקה.pdf";
-  if (pdfFrame) {
-    pdfFrame.src = state.pdfUrl;
-    pdfFrame.classList.remove("hidden");
+  state.pdfFile = file;
+  try {
+    await loadPdfFromBlob(file, file.name || "סריקה.pdf");
+    setPanelOpen("pdf", true);
+    updateStatusBar();
+    showToast(`PDF נטען: ${state.pdfName}`);
+    uploadPdfToSession(file);
+  } catch (e) {
+    clearPdfViewer();
+    state.pdfFile = null;
+    showToast(`שגיאה בטעינת PDF: ${e.message}`);
   }
-  if (pdfPlaceholder) pdfPlaceholder.classList.add("hidden");
-  if (pdfPanel) pdfPanel.classList.remove("panel-pdf--empty");
-  if (pdfClearBtn) pdfClearBtn.disabled = false;
-  if (pdfTitleName) pdfTitleName.textContent = `— ${state.pdfName}`;
-  showToast(`PDF נטען: ${state.pdfName}`);
+}
+
+function applyPanelVisibility() {
+  const order = [
+    { key: "doc", el: docPanel, divider: null },
+    { key: "pdf", el: pdfPanel, divider: pdfDivider },
+    { key: "quotes", el: quotesPanel, divider: quotesDivider },
+  ];
+
+  let seenOpen = false;
+  let openCount = 0;
+  for (const item of order) {
+    const open = !!state.panels[item.key];
+    if (item.el) item.el.classList.toggle("panel-hidden", !open);
+    if (item.divider) {
+      item.divider.classList.toggle("panel-hidden", !(open && seenOpen));
+    }
+    if (open) {
+      seenOpen = true;
+      openCount += 1;
+    }
+  }
+
+  if (workspace) {
+    workspace.classList.toggle("workspace--all-closed", openCount === 0);
+  }
+  if (workspaceEmpty) {
+    workspaceEmpty.classList.toggle("hidden", openCount > 0);
+  }
+
+  if (state.pdfDoc && state.panels.pdf) {
+    clearTimeout(window.__pdfResizeTimer);
+    window.__pdfResizeTimer = setTimeout(() => {
+      renderPdfPages(state.pdfDoc);
+    }, 180);
+  }
+}
+
+function setPanelOpen(panelKey, open) {
+  if (!(panelKey in state.panels)) return;
+  state.panels[panelKey] = !!open;
+  applyPanelVisibility();
+}
+
+function closePanel(panelKey) {
+  setPanelOpen(panelKey, false);
+}
+
+function totalDocCharCount() {
+  return state.paragraphs.reduce(
+    (sum, p) => sum + ((p.text || "").length + 1),
+    0
+  );
+}
+
+function progressFromParagraph(paraIndex, charOffset = 0) {
+  const total = totalDocCharCount();
+  if (!total) return 0;
+  let before = 0;
+  for (const p of state.paragraphs) {
+    const len = (p.text || "").length + 1;
+    if (Number(p.index) < Number(paraIndex)) {
+      before += len;
+    } else if (Number(p.index) === Number(paraIndex)) {
+      before += Math.max(0, Math.min(charOffset, len));
+      break;
+    }
+  }
+  return Math.max(0, Math.min(1, before / total));
+}
+
+function setPdfSyncParagraph(paraEl) {
+  if (state.pdfSyncParaEl === paraEl) return;
+  if (state.pdfSyncParaEl) {
+    state.pdfSyncParaEl.classList.remove("pdf-sync-active");
+  }
+  state.pdfSyncParaEl = paraEl || null;
+  if (paraEl) paraEl.classList.add("pdf-sync-active");
+}
+
+function loadPdfSyncOffset(key) {
+  if (!key) return 0;
+  try {
+    const raw = localStorage.getItem(key);
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function savePdfSyncOffset() {
+  if (!state.pdfOffsetStorageKey) return;
+  try {
+    localStorage.setItem(
+      state.pdfOffsetStorageKey,
+      String(state.pdfSyncOffsetY || 0)
+    );
+  } catch {
+    /* ignore quota / private mode */
+  }
+}
+
+function resetPdfSyncOffset() {
+  state.pdfSyncOffsetY = 0;
+  savePdfSyncOffset();
+  updatePdfHighlightFromProgress(state.pdfLastRatio || 0, { forceCenter: true });
+  showToast("יישור PDF אופס");
+}
+
+/** מיקום אנכי של אלמנט בתוך אזור ה-scroll של ה-PDF */
+function offsetTopWithinPdfPages(el) {
+  if (!pdfPages || !el) return 0;
+  const parentRect = pdfPages.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  return elRect.top - parentRect.top + pdfPages.scrollTop;
+}
+
+function getPdfContentLayout() {
+  const metrics = state.pdfPageMetrics.filter((m) => m.wrap);
+  if (!metrics.length) {
+    return { metrics: [], contentTop: 0, totalLayout: 0 };
+  }
+  const contentTop = offsetTopWithinPdfPages(metrics[0].wrap);
+  const last = metrics[metrics.length - 1].wrap;
+  const lastTop = offsetTopWithinPdfPages(last);
+  const totalLayout = Math.max(
+    1,
+    lastTop + last.offsetHeight - contentTop
+  );
+  return { metrics, contentTop, totalLayout };
+}
+
+function locatePdfTargetFromLayoutY(absLayoutY, contentTop, metrics) {
+  let target = metrics[0];
+  let yInPage = 0;
+  for (let i = 0; i < metrics.length; i++) {
+    const m = metrics[i];
+    const top = offsetTopWithinPdfPages(m.wrap) - contentTop;
+    const h = Math.max(1, m.wrap.offsetHeight);
+    const isLast = i === metrics.length - 1;
+    if (absLayoutY < top + h || isLast) {
+      target = m;
+      yInPage = Math.max(0, Math.min(h, absLayoutY - top));
+      break;
+    }
+  }
+  return { target, yInPage };
+}
+
+function centerPdfHighlightInView(highlightEl) {
+  if (!pdfPages || !highlightEl || !highlightEl.classList.contains("visible")) {
+    return;
+  }
+  const parentRect = pdfPages.getBoundingClientRect();
+  if (parentRect.height < 40) return;
+  const hlRect = highlightEl.getBoundingClientRect();
+  if (hlRect.height < 1) return;
+  const hlCenterY = hlRect.top + hlRect.height / 2;
+  const viewCenterY = parentRect.top + parentRect.height / 2;
+  const delta = hlCenterY - viewCenterY;
+  if (Math.abs(delta) < 2) return;
+  pdfPages.scrollTop += delta;
+}
+
+function updatePdfHighlightFromProgress(ratio, options = {}) {
+  if (!state.pdfPageMetrics.length || !pdfPages) return;
+
+  state.pdfLastRatio = ratio;
+  const fromDrag = !!options.fromDrag;
+  const forceCenter = !!options.forceCenter;
+
+  const { metrics, contentTop, totalLayout } = getPdfContentLayout();
+  if (!metrics.length || totalLayout < 1) return;
+
+  // היסט ישן בקואורדינטות canvas עלול להיות עצום אחרי resize — מצמצמים
+  if (Math.abs(state.pdfSyncOffsetY || 0) > totalLayout * 2) {
+    state.pdfSyncOffsetY = 0;
+    savePdfSyncOffset();
+  }
+
+  let absLayoutY =
+    Math.max(0, Math.min(1, ratio)) * totalLayout +
+    (state.pdfSyncOffsetY || 0);
+  absLayoutY = Math.max(0, Math.min(totalLayout, absLayoutY));
+
+  const { target, yInPage } = locatePdfTargetFromLayoutY(
+    absLayoutY,
+    contentTop,
+    metrics
+  );
+  const pageH = Math.max(1, target.wrap.offsetHeight);
+  const highlightHeight = Math.max(
+    48,
+    Math.min(pageH * 0.22, pageH * PDF_HIGHLIGHT_FRACTION)
+  );
+  let top = yInPage - highlightHeight / 2;
+  top = Math.max(0, Math.min(pageH - highlightHeight, top));
+
+  for (const metric of metrics) {
+    const hl = metric.highlightEl;
+    if (metric === target) {
+      hl.style.top = `${(top / pageH) * 100}%`;
+      hl.style.height = `${(highlightHeight / pageH) * 100}%`;
+      hl.classList.add("visible");
+    } else {
+      hl.classList.remove("visible");
+      hl.classList.remove("dragging");
+    }
+  }
+
+  if (fromDrag && !forceCenter) return;
+
+  const hl = target.highlightEl;
+  // שני frames — אחרי שה-layout/האחוזים התעדכנו
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      centerPdfHighlightInView(hl);
+    });
+  });
+}
+
+function bindPdfHighlightDrag(highlightEl) {
+  if (!highlightEl || highlightEl.dataset.dragBound) return;
+  highlightEl.dataset.dragBound = "1";
+
+  highlightEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const metric = state.pdfPageMetrics.find(
+      (m) => m.highlightEl === highlightEl
+    );
+    if (!metric) return;
+
+    state.pdfDragging = true;
+    highlightEl.classList.add("dragging");
+    const startClientY = e.clientY;
+    const startOffset = state.pdfSyncOffsetY || 0;
+
+    const onMove = (ev) => {
+      // dy במסך ≈ פיקסלים ב-layout של אזור ה-scroll
+      const dyCss = ev.clientY - startClientY;
+      state.pdfSyncOffsetY = startOffset + dyCss;
+      updatePdfHighlightFromProgress(state.pdfLastRatio || 0, {
+        fromDrag: true,
+      });
+    };
+
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      highlightEl.classList.remove("dragging");
+      state.pdfDragging = false;
+      savePdfSyncOffset();
+      updatePdfHighlightFromProgress(state.pdfLastRatio || 0, {
+        forceCenter: true,
+      });
+      showToast("יישור PDF נשמר — המערכת תמשיך לפי הסטייה שכוונת", 2800);
+    };
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
+function capturePdfSelectionProgress() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const startEl =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? range.startContainer
+      : range.startContainer.parentElement;
+  if (!startEl) return null;
+  const paraEl = startEl.closest(".doc-paragraph[data-para]");
+  if (!paraEl || !docContent.contains(paraEl)) return null;
+  const paraIndex = parseInt(paraEl.dataset.para, 10);
+  if (Number.isNaN(paraIndex)) return null;
+  const start = getTextOffsetInNode(
+    paraEl,
+    range.startContainer,
+    range.startOffset
+  );
+  return { paraIndex, charOffset: start, paraEl };
+}
+
+function progressFromPointer(clientY) {
+  const paras = [...docContent.querySelectorAll(".doc-paragraph[data-para]")];
+  if (!paras.length) return null;
+
+  let best = paras[0];
+  let bestDist = Infinity;
+  for (const el of paras) {
+    const rect = el.getBoundingClientRect();
+    if (clientY >= rect.top && clientY <= rect.bottom) {
+      best = el;
+      bestDist = 0;
+      break;
+    }
+    const dist =
+      clientY < rect.top ? rect.top - clientY : clientY - rect.bottom;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = el;
+    }
+  }
+
+  const paraIndex = parseInt(best.dataset.para, 10);
+  const rect = best.getBoundingClientRect();
+  const localRatio =
+    rect.height > 0
+      ? Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+      : 0;
+  const para = state.paragraphs.find((p) => Number(p.index) === paraIndex);
+  const charOffset = Math.floor(
+    localRatio * ((para?.text || "").length || 0)
+  );
+  return { paraIndex, charOffset, paraEl: best };
+}
+
+function syncPdfHighlight(clientY) {
+  if (!state.pdfDoc || !state.pdfPageMetrics.length || state.pdfDragging) return;
+  const fromSel = capturePdfSelectionProgress();
+  const info =
+    fromSel || (clientY != null ? progressFromPointer(clientY) : null);
+  if (!info) return;
+  setPdfSyncParagraph(info.paraEl);
+  updatePdfHighlightFromProgress(
+    progressFromParagraph(info.paraIndex, info.charOffset),
+    { forceCenter: true }
+  );
+}
+
+function bindPdfWordSync() {
+  if (!docContent || docContent.dataset.pdfSyncBound) return;
+  docContent.dataset.pdfSyncBound = "1";
+
+  let raf = 0;
+  let lastY = 0;
+
+  docContent.addEventListener("mousemove", (e) => {
+    lastY = e.clientY;
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      syncPdfHighlight(lastY);
+    });
+  });
+
+  document.addEventListener("selectionchange", () => {
+    if (state.pdfDragging) return;
+    const selInfo = capturePdfSelectionProgress();
+    if (!selInfo || !state.pdfDoc) return;
+    setPdfSyncParagraph(selInfo.paraEl);
+    updatePdfHighlightFromProgress(
+      progressFromParagraph(selInfo.paraIndex, selInfo.charOffset),
+      { forceCenter: true }
+    );
+  });
 }
 
 if (pdfInput) {
@@ -260,23 +800,57 @@ if (pdfInput) {
 if (pdfClearBtn) {
   pdfClearBtn.addEventListener("click", () => {
     clearPdfViewer();
+    state.pdfFile = null;
     if (pdfInput) pdfInput.value = "";
+    clearPdfFromSession();
     showToast("PDF הוסר");
   });
 }
 
+if (pdfResetAlignBtn) {
+  pdfResetAlignBtn.addEventListener("click", () => {
+    resetPdfSyncOffset();
+  });
+}
+
+document.querySelectorAll("[data-close-panel]").forEach((btn) => {
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    closePanel(btn.getAttribute("data-close-panel"));
+  });
+});
+
+applyPanelVisibility();
+
+bindPdfWordSync();
+
+window.addEventListener("resize", () => {
+  if (!state.pdfDoc) return;
+  clearTimeout(window.__pdfResizeTimer);
+  window.__pdfResizeTimer = setTimeout(() => {
+    renderPdfPages(state.pdfDoc);
+  }, 250);
+});
+
 async function refreshAll(options = {}) {
-  const [docData, quotesData] = await Promise.all([
-    api("/document"),
-    api("/quotes"),
-  ]);
-  state.paragraphs = docData.paragraphs;
-  state.quotes = quotesData.quotes;
+  const tasks = [];
+  if (state.loaded) tasks.push(api("/document").then((d) => ({ type: "doc", d })));
+  if (state.quotesLoaded) {
+    tasks.push(api("/quotes").then((d) => ({ type: "quotes", d })));
+  }
+  const results = await Promise.all(tasks);
+  for (const r of results) {
+    if (r.type === "doc") state.paragraphs = r.d.paragraphs;
+    if (r.type === "quotes") state.quotes = r.d.quotes;
+  }
   if (options.skipFlushEdits) state.skipFlushEdits = true;
   await renderDocument(state.currentMatches);
   state.skipFlushEdits = false;
-  renderQuotes(searchInput.value);
-  scrollToSelectedQuote();
+  if (state.quotesLoaded) {
+    renderQuotes(searchInput.value);
+    scrollToSelectedQuote();
+  }
 }
 
 function resolveMatchOffsets(text, match) {
@@ -711,6 +1285,156 @@ async function flushPendingEdits() {
   }
 }
 
+function getCaretPlainOffset(el) {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (!el.contains(range.startContainer)) return null;
+  return getTextOffsetInNode(el, range.startContainer, range.startOffset);
+}
+
+function nextEditableParagraph(el) {
+  let n = el.nextElementSibling;
+  while (n) {
+    if (n.classList?.contains("doc-paragraph") && n.dataset.para != null) {
+      return n;
+    }
+    n = n.nextElementSibling;
+  }
+  return null;
+}
+
+function prevEditableParagraph(el) {
+  let n = el.previousElementSibling;
+  while (n) {
+    if (n.classList?.contains("doc-paragraph") && n.dataset.para != null) {
+      return n;
+    }
+    n = n.previousElementSibling;
+  }
+  return null;
+}
+
+function placeCaretInParagraph(paraIndex, offset) {
+  const el = docContent.querySelector(
+    `.doc-paragraph[data-para="${paraIndex}"]`
+  );
+  if (!el) return;
+  el.focus();
+  const target = Math.max(0, offset | 0);
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let count = 0;
+  let node = walker.nextNode();
+  while (node) {
+    const len = node.textContent.length;
+    if (count + len >= target) {
+      const range = document.createRange();
+      range.setStart(node, Math.min(target - count, len));
+      range.collapse(true);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return;
+    }
+    count += len;
+    node = walker.nextNode();
+  }
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+async function applyParagraphStructureResult(result, caretParaIndex, caretOffset) {
+  if (!result?.success) return;
+  state.paragraphs = result.paragraphs || state.paragraphs;
+  state.currentMatches = [];
+  state.selectedQuoteId = null;
+  state.skipFlushEdits = true;
+  await renderDocument();
+  state.skipFlushEdits = false;
+  setDirty(true);
+  afterLayout(() => placeCaretInParagraph(caretParaIndex, caretOffset));
+  showToast("המסמך עודכן — זכרי לשמור", 1800);
+}
+
+async function mergeParagraphElements(firstEl, secondEl) {
+  if (state.blockDomToServerSync || state.replacing) return;
+  const firstIdx = parseInt(firstEl.dataset.para, 10);
+  const secondIdx = parseInt(secondEl.dataset.para, 10);
+  if (Number.isNaN(firstIdx) || Number.isNaN(secondIdx)) return;
+  if (secondIdx !== firstIdx + 1) {
+    // אחרי רינדור האינדקסים רציפים; אם לא — רענון ואז ניסיון לפי DOM בלבד נכשל
+    showToast("לא ניתן לאחד פסקאות אלה כרגע");
+    return;
+  }
+
+  const firstSource = firstEl.dataset.source || "paragraph";
+  const secondSource = secondEl.dataset.source || "paragraph";
+  if (firstSource !== "paragraph" || secondSource !== "paragraph") {
+    showToast("איחוד פסקאות אינו נתמך בשורות טבלה");
+    return;
+  }
+
+  clearTimeout(state.editDebounceTimer);
+  state.blockDomToServerSync = true;
+  try {
+    const result = await api("/merge-paragraph", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        paragraph_index: firstIdx,
+        first_text: getParagraphPlainText(firstEl),
+        second_text: getParagraphPlainText(secondEl),
+      }),
+    });
+    const caret =
+      result.caret_offset != null
+        ? result.caret_offset
+        : getParagraphPlainText(firstEl).length;
+    await applyParagraphStructureResult(result, firstIdx, caret);
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    state.blockDomToServerSync = false;
+  }
+}
+
+async function splitParagraphElement(el, offset) {
+  if (state.blockDomToServerSync || state.replacing) return;
+  const paraIdx = parseInt(el.dataset.para, 10);
+  if (Number.isNaN(paraIdx)) return;
+  if ((el.dataset.source || "paragraph") !== "paragraph") {
+    showToast("פיצול פסקה אינו נתמך בשורות טבלה");
+    return;
+  }
+
+  clearTimeout(state.editDebounceTimer);
+  state.blockDomToServerSync = true;
+  try {
+    const result = await api("/split-paragraph", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        paragraph_index: paraIdx,
+        offset,
+        text: getParagraphPlainText(el),
+      }),
+    });
+    const newIdx =
+      result.new_paragraph_index != null
+        ? result.new_paragraph_index
+        : paraIdx + 1;
+    await applyParagraphStructureResult(result, newIdx, 0);
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    state.blockDomToServerSync = false;
+  }
+}
+
 function bindDocumentEditors() {
   if (docContent.dataset.editorsBound) return;
   docContent.dataset.editorsBound = "1";
@@ -741,6 +1465,40 @@ function bindDocumentEditors() {
       if (state.blockDomToServerSync || state.replacing) return;
       syncParagraphFromElement(para, { silent: true });
     }, 1200);
+  });
+
+  docContent.addEventListener("keydown", (e) => {
+    const para = e.target.closest(".doc-paragraph[contenteditable=true]");
+    if (!para || state.blockDomToServerSync || state.replacing) return;
+    if (para.getAttribute("contenteditable") === "false") return;
+
+    const sel = window.getSelection();
+    if (!sel || !sel.isCollapsed || !sel.rangeCount) return;
+
+    const offset = getCaretPlainOffset(para);
+    if (offset == null) return;
+    const textLen = getParagraphPlainText(para).length;
+
+    if (e.key === "Delete" && offset >= textLen) {
+      const next = nextEditableParagraph(para);
+      if (!next) return;
+      e.preventDefault();
+      mergeParagraphElements(para, next, "forward");
+      return;
+    }
+
+    if (e.key === "Backspace" && offset <= 0) {
+      const prev = prevEditableParagraph(para);
+      if (!prev) return;
+      e.preventDefault();
+      mergeParagraphElements(prev, para, "backward");
+      return;
+    }
+
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      splitParagraphElement(para, offset);
+    }
   });
 
   docContent.addEventListener("dblclick", (e) => {
