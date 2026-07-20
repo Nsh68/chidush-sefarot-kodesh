@@ -328,6 +328,7 @@ body {
   display: flex;
   flex-direction: column;
   background: #2a1a14;
+  position: relative;
 }
 
 .pdf-placeholder {
@@ -353,6 +354,7 @@ body {
   align-items: center;
   gap: 0.85rem;
   background: #1a1210;
+  position: relative;
 }
 
 .pdf-pages.hidden,
@@ -375,34 +377,33 @@ body {
   display: block;
 }
 
-.pdf-highlight {
+/* מלבן קבוע במרכז חלון ה-PDF — התוכן נגלל מתחתיו */
+.pdf-sync-marker {
   position: absolute;
-  left: 3%;
-  right: 3%;
-  height: 12%;
-  top: 0;
-  background: rgba(201, 162, 39, 0.38);
-  border: 2px solid rgba(139, 46, 46, 0.85);
+  left: 50%;
+  top: 50%;
+  width: min(920px, 88%);
+  height: 120px;
+  transform: translate(-50%, -50%);
+  background: rgba(201, 162, 39, 0.34);
+  border: 2px solid rgba(139, 46, 46, 0.9);
   border-radius: 4px;
   box-shadow: 0 0 16px rgba(201, 162, 39, 0.55);
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-  z-index: 2;
+  z-index: 6;
   cursor: grab;
   touch-action: none;
   user-select: none;
-}
-
-.pdf-highlight.visible {
-  opacity: 1;
   pointer-events: auto;
+  box-sizing: border-box;
 }
 
-.pdf-highlight.dragging,
-.pdf-highlight.visible:active {
+.pdf-sync-marker.hidden {
+  display: none;
+}
+
+.pdf-sync-marker.dragging,
+.pdf-sync-marker:active {
   cursor: grabbing;
-  transition: none;
   background: rgba(201, 162, 39, 0.5);
 }
 

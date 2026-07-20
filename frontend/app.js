@@ -40,9 +40,10 @@ const state = {
   pdfRenderToken: 0,
   pdfSyncParaEl: null,
   pdfLastRatio: 0,
-  pdfSyncOffsetY: 0,
+  pdfSyncOffsetRatio: 0,
   pdfDragging: false,
   pdfOffsetStorageKey: "",
+  scrollSyncLock: false,
   panels: {
     doc: true,
     pdf: true,
@@ -302,12 +303,13 @@ function clearPdfViewer() {
     pdfPages.innerHTML = "";
     pdfPages.classList.add("hidden");
   }
+  hidePdfSyncMarker();
   if (pdfPlaceholder) pdfPlaceholder.classList.remove("hidden");
   if (pdfPanel) pdfPanel.classList.add("panel-pdf--empty");
   if (pdfClearBtn) pdfClearBtn.disabled = true;
   if (pdfResetAlignBtn) pdfResetAlignBtn.disabled = true;
   if (pdfTitleName) pdfTitleName.textContent = "";
-  state.pdfSyncOffsetY = 0;
+  state.pdfSyncOffsetRatio = 0;
   state.pdfOffsetStorageKey = "";
   state.pdfLastRatio = 0;
   if (typeof updateStatusBar === "function") updateStatusBar();
@@ -368,12 +370,7 @@ async function renderPdfPages(pdf) {
     canvas.height = viewport.height;
     const ctx = canvas.getContext("2d");
 
-    const highlightEl = document.createElement("div");
-    highlightEl.className = "pdf-highlight";
-    highlightEl.setAttribute("aria-hidden", "true");
-
     wrap.appendChild(canvas);
-    wrap.appendChild(highlightEl);
     pdfPages.appendChild(wrap);
 
     await page.render({ canvasContext: ctx, viewport }).promise;
@@ -383,15 +380,18 @@ async function renderPdfPages(pdf) {
       pageNum,
       height: viewport.height,
       wrap,
-      highlightEl,
     });
     state.pdfTotalHeight += viewport.height;
-    bindPdfHighlightDrag(highlightEl);
   }
 
-  if (state.pdfDoc && Number.isFinite(state.pdfLastRatio)) {
-    updatePdfHighlightFromProgress(state.pdfLastRatio, { forceCenter: true });
-  }
+  ensurePdfSyncMarker();
+  bindPdfSyncMarkerDrag();
+  requestAnimationFrame(() => {
+    syncPanelsToRatio(getScrollProgress(docContent), {
+      driver: "word",
+      force: true,
+    });
+  });
 }
 
 async function loadPdfFromBlob(blob, name) {
@@ -400,8 +400,8 @@ async function loadPdfFromBlob(blob, name) {
   const pdf = await pdfjsLib.getDocument({ data }).promise;
   state.pdfDoc = pdf;
   state.pdfName = name || "סריקה.pdf";
-  state.pdfOffsetStorageKey = `pdfSyncOffsetV2:${state.pdfName}:${data.byteLength}`;
-  state.pdfSyncOffsetY = loadPdfSyncOffset(state.pdfOffsetStorageKey);
+  state.pdfOffsetStorageKey = `pdfSyncOffsetV3:${state.pdfName}:${data.byteLength}`;
+  state.pdfSyncOffsetRatio = loadPdfSyncOffset(state.pdfOffsetStorageKey);
   if (pdfTitleName) pdfTitleName.textContent = `— ${state.pdfName}`;
   if (pdfPlaceholder) pdfPlaceholder.classList.add("hidden");
   if (pdfPages) pdfPages.classList.remove("hidden");
@@ -507,12 +507,18 @@ function setPdfSyncParagraph(paraEl) {
   if (paraEl) paraEl.classList.add("pdf-sync-active");
 }
 
+function clamp01(n) {
+  return Math.max(0, Math.min(1, n));
+}
+
 function loadPdfSyncOffset(key) {
   if (!key) return 0;
   try {
     const raw = localStorage.getItem(key);
     const n = Number(raw);
-    return Number.isFinite(n) ? n : 0;
+    if (!Number.isFinite(n)) return 0;
+    if (Math.abs(n) > 1.5) return 0;
+    return n;
   } catch {
     return 0;
   }
@@ -523,170 +529,187 @@ function savePdfSyncOffset() {
   try {
     localStorage.setItem(
       state.pdfOffsetStorageKey,
-      String(state.pdfSyncOffsetY || 0)
+      String(state.pdfSyncOffsetRatio || 0)
     );
   } catch {
-    /* ignore quota / private mode */
+    /* ignore */
   }
 }
 
 function resetPdfSyncOffset() {
-  state.pdfSyncOffsetY = 0;
+  state.pdfSyncOffsetRatio = 0;
   savePdfSyncOffset();
-  updatePdfHighlightFromProgress(state.pdfLastRatio || 0, { forceCenter: true });
+  syncPanelsToRatio(getScrollProgress(docContent), {
+    driver: "word",
+    force: true,
+  });
   showToast("יישור PDF אופס");
 }
 
-/** מיקום אנכי של אלמנט בתוך אזור ה-scroll של ה-PDF */
-function offsetTopWithinPdfPages(el) {
-  if (!pdfPages || !el) return 0;
-  const parentRect = pdfPages.getBoundingClientRect();
-  const elRect = el.getBoundingClientRect();
-  return elRect.top - parentRect.top + pdfPages.scrollTop;
+function getScrollProgress(container) {
+  if (!container) return 0;
+  const maxScroll = container.scrollHeight - container.clientHeight;
+  if (maxScroll <= 1) return 0;
+  const center = container.scrollTop + container.clientHeight / 2;
+  return clamp01(center / Math.max(1, container.scrollHeight));
 }
 
-function getPdfContentLayout() {
-  const metrics = state.pdfPageMetrics.filter((m) => m.wrap);
-  if (!metrics.length) {
-    return { metrics: [], contentTop: 0, totalLayout: 0 };
-  }
-  const contentTop = offsetTopWithinPdfPages(metrics[0].wrap);
-  const last = metrics[metrics.length - 1].wrap;
-  const lastTop = offsetTopWithinPdfPages(last);
-  const totalLayout = Math.max(
-    1,
-    lastTop + last.offsetHeight - contentTop
+function setScrollProgress(container, ratio) {
+  if (!container) return;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  const center = clamp01(ratio) * Math.max(1, container.scrollHeight);
+  container.scrollTop = Math.max(
+    0,
+    Math.min(maxScroll, center - container.clientHeight / 2)
   );
-  return { metrics, contentTop, totalLayout };
 }
 
-function locatePdfTargetFromLayoutY(absLayoutY, contentTop, metrics) {
-  let target = metrics[0];
-  let yInPage = 0;
-  for (let i = 0; i < metrics.length; i++) {
-    const m = metrics[i];
-    const top = offsetTopWithinPdfPages(m.wrap) - contentTop;
-    const h = Math.max(1, m.wrap.offsetHeight);
-    const isLast = i === metrics.length - 1;
-    if (absLayoutY < top + h || isLast) {
-      target = m;
-      yInPage = Math.max(0, Math.min(h, absLayoutY - top));
-      break;
+/** יחס 0–1 לפי מיקום העכבר בתוך אזור הגלילה (כולל scrollTop) */
+function ratioFromClientY(container, clientY) {
+  if (!container) return 0;
+  const rect = container.getBoundingClientRect();
+  const yInContent = container.scrollTop + (clientY - rect.top);
+  return clamp01(yInContent / Math.max(1, container.scrollHeight));
+}
+
+function getPdfWrapper() {
+  return pdfPages?.parentElement || null;
+}
+
+function ensurePdfSyncMarker() {
+  const wrapper = getPdfWrapper();
+  if (!wrapper) return null;
+  let marker = wrapper.querySelector("#pdf-sync-marker");
+  if (!marker) {
+    marker = document.createElement("div");
+    marker.id = "pdf-sync-marker";
+    marker.className = "pdf-sync-marker hidden";
+    marker.title =
+      "גררי למעלה/למטה כדי לכוון את היישור מול ה-Word — ההיסט נשמר";
+    marker.setAttribute("aria-hidden", "true");
+    wrapper.appendChild(marker);
+    marker.dataset.dragBound = "";
+    bindPdfSyncMarkerDrag();
+  }
+  return marker;
+}
+
+function showPdfSyncMarker() {
+  const marker = ensurePdfSyncMarker();
+  if (marker) marker.classList.remove("hidden");
+}
+
+function hidePdfSyncMarker() {
+  const wrapper = getPdfWrapper();
+  const marker = wrapper?.querySelector("#pdf-sync-marker");
+  if (marker) marker.classList.add("hidden");
+}
+
+/**
+ * driver: "word" | "pdf" | "mouse"
+ * wordRatio — מיקום במסמך המלא (0–1); PDF = wordRatio + offset
+ * המלבן תמיד במרכז החלון; רק התוכן נגלל.
+ */
+function syncPanelsToRatio(wordRatio, options = {}) {
+  if (!docContent || !pdfPages || !state.pdfDoc) return;
+  if (state.scrollSyncLock && !options.force) return;
+  if (state.pdfDragging && !options.force) return;
+
+  const driver = options.driver || "word";
+  state.scrollSyncLock = true;
+  try {
+    const wRatio = clamp01(wordRatio);
+    state.pdfLastRatio = wRatio;
+    const pdfRatio = clamp01(wRatio + (state.pdfSyncOffsetRatio || 0));
+
+    if (driver === "word" || driver === "mouse") {
+      if (driver === "word" && options.scrollWord) {
+        setScrollProgress(docContent, wRatio);
+      }
+      setScrollProgress(pdfPages, pdfRatio);
+    } else if (driver === "pdf") {
+      setScrollProgress(docContent, wRatio);
     }
-  }
-  return { target, yInPage };
-}
 
-function centerPdfHighlightInView(highlightEl) {
-  if (!pdfPages || !highlightEl || !highlightEl.classList.contains("visible")) {
-    return;
-  }
-  const parentRect = pdfPages.getBoundingClientRect();
-  if (parentRect.height < 40) return;
-  const hlRect = highlightEl.getBoundingClientRect();
-  if (hlRect.height < 1) return;
-  const hlCenterY = hlRect.top + hlRect.height / 2;
-  const viewCenterY = parentRect.top + parentRect.height / 2;
-  const delta = hlCenterY - viewCenterY;
-  if (Math.abs(delta) < 2) return;
-  pdfPages.scrollTop += delta;
-}
+    showPdfSyncMarker();
 
-function updatePdfHighlightFromProgress(ratio, options = {}) {
-  if (!state.pdfPageMetrics.length || !pdfPages) return;
-
-  state.pdfLastRatio = ratio;
-  const fromDrag = !!options.fromDrag;
-  const forceCenter = !!options.forceCenter;
-
-  const { metrics, contentTop, totalLayout } = getPdfContentLayout();
-  if (!metrics.length || totalLayout < 1) return;
-
-  // היסט ישן בקואורדינטות canvas עלול להיות עצום אחרי resize — מצמצמים
-  if (Math.abs(state.pdfSyncOffsetY || 0) > totalLayout * 2) {
-    state.pdfSyncOffsetY = 0;
-    savePdfSyncOffset();
-  }
-
-  let absLayoutY =
-    Math.max(0, Math.min(1, ratio)) * totalLayout +
-    (state.pdfSyncOffsetY || 0);
-  absLayoutY = Math.max(0, Math.min(totalLayout, absLayoutY));
-
-  const { target, yInPage } = locatePdfTargetFromLayoutY(
-    absLayoutY,
-    contentTop,
-    metrics
-  );
-  const pageH = Math.max(1, target.wrap.offsetHeight);
-  const highlightHeight = Math.max(
-    48,
-    Math.min(pageH * 0.22, pageH * PDF_HIGHLIGHT_FRACTION)
-  );
-  let top = yInPage - highlightHeight / 2;
-  top = Math.max(0, Math.min(pageH - highlightHeight, top));
-
-  for (const metric of metrics) {
-    const hl = metric.highlightEl;
-    if (metric === target) {
-      hl.style.top = `${(top / pageH) * 100}%`;
-      hl.style.height = `${(highlightHeight / pageH) * 100}%`;
-      hl.classList.add("visible");
+    if (driver === "mouse") {
+      /* פסקת הסימון כבר נקבעת מ־mousemove */
     } else {
-      hl.classList.remove("visible");
-      hl.classList.remove("dragging");
+      const midY =
+        docContent.getBoundingClientRect().top + docContent.clientHeight / 2;
+      const info = progressFromPointer(midY);
+      if (info) setPdfSyncParagraph(info.paraEl);
     }
-  }
-
-  if (fromDrag && !forceCenter) return;
-
-  const hl = target.highlightEl;
-  // שני frames — אחרי שה-layout/האחוזים התעדכנו
-  requestAnimationFrame(() => {
+  } finally {
     requestAnimationFrame(() => {
-      centerPdfHighlightInView(hl);
+      state.scrollSyncLock = false;
     });
+  }
+}
+
+function syncFromWord(options = {}) {
+  syncPanelsToRatio(getScrollProgress(docContent), {
+    driver: "word",
+    force: !!options.force,
   });
 }
 
-function bindPdfHighlightDrag(highlightEl) {
-  if (!highlightEl || highlightEl.dataset.dragBound) return;
-  highlightEl.dataset.dragBound = "1";
+function syncFromPdf(options = {}) {
+  if (!pdfPages) return;
+  const pdfRatio = getScrollProgress(pdfPages);
+  const wordRatio = clamp01(pdfRatio - (state.pdfSyncOffsetRatio || 0));
+  syncPanelsToRatio(wordRatio, { driver: "pdf", force: !!options.force });
+}
 
-  highlightEl.addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
+function bindPdfSyncMarkerDrag() {
+  const marker = ensurePdfSyncMarker();
+  if (!marker || marker.dataset.dragBound === "1") return;
+  marker.dataset.dragBound = "1";
+
+  marker.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || !pdfPages) return;
     e.preventDefault();
     e.stopPropagation();
 
-    const metric = state.pdfPageMetrics.find(
-      (m) => m.highlightEl === highlightEl
-    );
-    if (!metric) return;
-
     state.pdfDragging = true;
-    highlightEl.classList.add("dragging");
-    const startClientY = e.clientY;
-    const startOffset = state.pdfSyncOffsetY || 0;
+    marker.classList.add("dragging");
+    const startY = e.clientY;
+    const startScrollTop = pdfPages.scrollTop;
+    const startOffset = state.pdfSyncOffsetRatio || 0;
+    const wordRatio = Number.isFinite(state.pdfLastRatio)
+      ? state.pdfLastRatio
+      : getScrollProgress(docContent);
+    const maxScroll = Math.max(0, pdfPages.scrollHeight - pdfPages.clientHeight);
 
     const onMove = (ev) => {
-      // dy במסך ≈ פיקסלים ב-layout של אזור ה-scroll
-      const dyCss = ev.clientY - startClientY;
-      state.pdfSyncOffsetY = startOffset + dyCss;
-      updatePdfHighlightFromProgress(state.pdfLastRatio || 0, {
-        fromDrag: true,
+      const dy = ev.clientY - startY;
+      // גרירת המלבן מזיזה את התוכן מתחתיו (המלבן נשאר במרכז)
+      state.scrollSyncLock = true;
+      pdfPages.scrollTop = Math.max(
+        0,
+        Math.min(maxScroll, startScrollTop - dy)
+      );
+      const pdfRatio = getScrollProgress(pdfPages);
+      state.pdfSyncOffsetRatio = Math.max(
+        -0.95,
+        Math.min(0.95, pdfRatio - wordRatio)
+      );
+      requestAnimationFrame(() => {
+        state.scrollSyncLock = false;
       });
     };
 
     const onUp = () => {
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
-      highlightEl.classList.remove("dragging");
+      marker.classList.remove("dragging");
       state.pdfDragging = false;
+      if (!Number.isFinite(state.pdfSyncOffsetRatio)) {
+        state.pdfSyncOffsetRatio = startOffset;
+      }
       savePdfSyncOffset();
-      updatePdfHighlightFromProgress(state.pdfLastRatio || 0, {
-        forceCenter: true,
-      });
-      showToast("יישור PDF נשמר — המערכת תמשיך לפי הסטייה שכוונת", 2800);
+      showToast("יישור PDF נשמר", 2200);
     };
 
     document.addEventListener("mousemove", onMove);
@@ -749,45 +772,63 @@ function progressFromPointer(clientY) {
   return { paraIndex, charOffset, paraEl: best };
 }
 
-function syncPdfHighlight(clientY) {
-  if (!state.pdfDoc || !state.pdfPageMetrics.length || state.pdfDragging) return;
-  const fromSel = capturePdfSelectionProgress();
-  const info =
-    fromSel || (clientY != null ? progressFromPointer(clientY) : null);
-  if (!info) return;
-  setPdfSyncParagraph(info.paraEl);
-  updatePdfHighlightFromProgress(
-    progressFromParagraph(info.paraIndex, info.charOffset),
-    { forceCenter: true }
-  );
-}
-
 function bindPdfWordSync() {
   if (!docContent || docContent.dataset.pdfSyncBound) return;
   docContent.dataset.pdfSyncBound = "1";
 
+  docContent.addEventListener(
+    "scroll",
+    () => {
+      if (!state.pdfDoc || state.pdfDragging) return;
+      syncFromWord();
+    },
+    { passive: true }
+  );
+
+  if (pdfPages) {
+    pdfPages.addEventListener(
+      "scroll",
+      () => {
+        if (!state.pdfDoc || state.pdfDragging) return;
+        syncFromPdf();
+      },
+      { passive: true }
+    );
+  }
+
   let raf = 0;
   let lastY = 0;
-
   docContent.addEventListener("mousemove", (e) => {
+    if (!state.pdfDoc || state.pdfDragging) return;
     lastY = e.clientY;
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
-      syncPdfHighlight(lastY);
+      const info = progressFromPointer(lastY);
+      if (info) setPdfSyncParagraph(info.paraEl);
+      // מיקום העכבר ב-Word מזיז את ה-PDF ואת המלבן
+      const wordRatio = ratioFromClientY(docContent, lastY);
+      syncPanelsToRatio(wordRatio, { driver: "mouse", force: true });
     });
   });
 
   document.addEventListener("selectionchange", () => {
-    if (state.pdfDragging) return;
+    if (state.pdfDragging || !state.pdfDoc) return;
     const selInfo = capturePdfSelectionProgress();
-    if (!selInfo || !state.pdfDoc) return;
+    if (!selInfo) return;
     setPdfSyncParagraph(selInfo.paraEl);
-    updatePdfHighlightFromProgress(
-      progressFromParagraph(selInfo.paraIndex, selInfo.charOffset),
-      { forceCenter: true }
+    const wordRatio = progressFromParagraph(
+      selInfo.paraIndex,
+      selInfo.charOffset
     );
+    syncPanelsToRatio(wordRatio, {
+      driver: "word",
+      scrollWord: true,
+      force: true,
+    });
   });
+
+  bindPdfSyncMarkerDrag();
 }
 
 if (pdfInput) {
