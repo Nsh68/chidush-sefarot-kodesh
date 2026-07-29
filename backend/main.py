@@ -1,16 +1,44 @@
 from __future__ import annotations
 
 import shutil
+from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.docx_handler import DocxHandler
+from backend.ocr_engine import ocr_manager, pdf_page_count
+from backend.ocr_settings import (
+    MAX_PAGES_PER_RUN,
+    default_save_dir,
+    estimate_cost_pages,
+    ocr_api_key,
+    ocr_model,
+    ocr_provider,
+)
+from backend.project_store import (
+    current_project,
+    find_related,
+    list_chapter_pdfs,
+    list_projects_under_suggested,
+    open_or_create_under_suggested,
+    open_project,
+    resolve_output_base,
+    resolve_project_root,
+    suggested_root,
+)
 from backend.quotes_loader import Quote, load_quotes
+from backend.source_extractor import extract_sources, write_sources_xlsx
+from backend.tts_engine import (
+    synthesize_mp3,
+    tts_configured,
+    tts_model,
+    tts_voice,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -64,6 +92,7 @@ class ReplaceRequest(BaseModel):
     paragraph_index: int | None = None
     start: int | None = None
     end: int | None = None
+    use_niqqud: bool = True
 
 
 class SkipRequest(BaseModel):
@@ -85,6 +114,33 @@ class SplitParagraphRequest(BaseModel):
     paragraph_index: int
     offset: int
     text: str | None = None
+
+
+class OcrStartRequest(BaseModel):
+    page_start: int = Field(default=1, ge=1)
+    page_end: int = Field(default=MAX_PAGES_PER_RUN, ge=1)
+    chapter_title: str | None = None
+
+
+class OcrResumeRequest(BaseModel):
+    job_id: str
+
+
+class TtsSpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+
+
+class ProjectOpenRequest(BaseModel):
+    path: str | None = None
+    book_name: str | None = None
+
+
+class ProjectLoadChapterRequest(BaseModel):
+    base: str
+
+
+class SourcesExtractRequest(BaseModel):
+    chapter_title: str | None = None
 
 
 def _get_quote(quote_id: int) -> Quote:
@@ -321,6 +377,7 @@ def replace_quote(req: ReplaceRequest):
         paragraph_index=req.paragraph_index,
         start=req.start,
         end=req.end,
+        use_niqqud=req.use_niqqud,
     )
     if result.get("success"):
         quote.status = "הוחלף"
@@ -466,6 +523,468 @@ def clear_pdf():
     return {"success": True}
 
 
+@app.get("/api/ocr/config")
+def ocr_config():
+    save_dir = default_save_dir()
+    proj = current_project()
+    return {
+        "provider": ocr_provider(),
+        "model": ocr_model(),
+        "has_api_key": bool(ocr_api_key()),
+        "max_pages": MAX_PAGES_PER_RUN,
+        "default_save_dir": str(save_dir),
+        "notice_job": ocr_manager.latest_notice_job(),
+        "jobs": ocr_manager.list_jobs()[:8],
+        "project": proj,
+        "suggested_root": str(suggested_root()),
+    }
+
+
+@app.get("/api/project/status")
+def project_status():
+    proj = current_project()
+    return {
+        "has_project": bool(proj),
+        "project": proj,
+        "suggested_root": str(suggested_root()),
+        "chapters": list_chapter_pdfs() if proj else [],
+        "existing_projects": list_projects_under_suggested(),
+    }
+
+
+@app.post("/api/project/open")
+def project_open(req: ProjectOpenRequest):
+    try:
+        if req.path and req.path.strip():
+            root = resolve_project_root(Path(req.path.strip()))
+            if not root.exists():
+                root.mkdir(parents=True, exist_ok=True)
+            proj = open_project(root, book_name=(req.book_name or root.name))
+        else:
+            name = (req.book_name or "").strip() or "ספר_חדש"
+            proj = open_or_create_under_suggested(name)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "success": True,
+        "project": proj,
+        "chapters": list_chapter_pdfs(),
+        "existing_projects": list_projects_under_suggested(),
+    }
+
+
+@app.post("/api/project/browse")
+def project_browse():
+    """חלון בחירת תיקייה מקומי (tkinter) — מתאים לאפליקציה על localhost."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"לא ניתן לפתוח חלון בחירת תיקייה: {e}",
+        ) from e
+
+    initial = str(get_last_or_suggested())
+    try:
+        root_win = tk.Tk()
+        root_win.withdraw()
+        root_win.attributes("-topmost", True)
+        chosen = filedialog.askdirectory(
+            title="בחרי תיקיית פרויקט ספר",
+            initialdir=initial,
+        )
+        root_win.destroy()
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"בחירת תיקייה נכשלה: {e}",
+        ) from e
+
+    if not chosen:
+        return {"success": False, "cancelled": True}
+
+    try:
+        proj = open_project(Path(chosen))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "success": True,
+        "project": proj,
+        "chapters": list_chapter_pdfs(),
+        "existing_projects": list_projects_under_suggested(),
+    }
+
+
+def get_last_or_suggested() -> Path:
+    from backend.project_store import get_last_project_root
+
+    last = get_last_project_root()
+    return last if last else suggested_root()
+
+
+@app.get("/api/project/chapters")
+def project_chapters():
+    if not current_project():
+        raise HTTPException(status_code=400, detail="אין פרויקט פתוח")
+    return {"chapters": list_chapter_pdfs()}
+
+
+@app.get("/api/project/related")
+def project_related(base: str):
+    if not base.strip():
+        raise HTTPException(status_code=400, detail="חסר שם פרק")
+    return find_related(base.strip())
+
+
+@app.post("/api/project/load-chapter")
+async def project_load_chapter(req: ProjectLoadChapterRequest):
+    """טוען לסשן PDF/Word/Excel עם אותו בסיס־שם אם קיימים."""
+    related = find_related(req.base)
+    loaded = {"pdf": False, "word": False, "excel": False, "base": related["base"]}
+
+    if related.get("pdf"):
+        pdf_src = Path(related["pdf"])
+        session_dir = _session_dir()
+        dest = session_dir / pdf_src.name
+        shutil.copy2(pdf_src, dest)
+        session.pdf_path = dest
+        loaded["pdf"] = True
+        loaded["pdf_name"] = dest.name
+
+    word_payload = None
+    if related.get("word"):
+        word_src = Path(related["word"])
+        session_dir = _session_dir()
+        dest = session_dir / word_src.name
+        shutil.copy2(word_src, dest)
+        try:
+            handler = DocxHandler(dest)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Word: {e}") from e
+        session.docx_path = dest
+        session.docx_handler = handler
+        loaded["word"] = True
+        loaded["docx_name"] = dest.name
+        paragraphs = handler.get_paragraphs()
+        word_payload = {
+            "paragraph_count": len(paragraphs),
+            "paragraphs": [
+                {"index": p.index, "text": p.text, "source": p.source}
+                for p in paragraphs
+            ],
+        }
+
+    quotes_payload = None
+    if related.get("excel"):
+        excel_src = Path(related["excel"])
+        session_dir = _session_dir()
+        dest = session_dir / excel_src.name
+        shutil.copy2(excel_src, dest)
+        try:
+            quotes = load_quotes(dest)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Excel: {e}") from e
+        session.quotes_path = dest
+        session.quotes = quotes
+        loaded["excel"] = True
+        loaded["quotes_name"] = dest.name
+        quotes_payload = _quotes_summary(quotes)
+
+    return {
+        "success": True,
+        "loaded": loaded,
+        "related": related,
+        "word": word_payload,
+        "quotes": quotes_payload,
+    }
+
+
+@app.post("/api/project/upload-chapter-pdf")
+async def project_upload_chapter_pdf(
+    pdf: UploadFile = File(...),
+    chapter_title: str | None = Form(None),
+):
+    """שומר PDF לתיקיית הפרקים בפרויקט ומעלה לסשן."""
+    proj = current_project()
+    if not proj:
+        raise HTTPException(status_code=400, detail="יש לפתוח פרויקט תחילה")
+    pdf_dir = Path(proj["folders"]["pdf"])
+    base = resolve_output_base(chapter_title, Path(pdf.filename or "chapter").stem)
+    dest = pdf_dir / f"{base}.pdf"
+    with open(dest, "wb") as f:
+        shutil.copyfileobj(pdf.file, f)
+
+    session_dir = _session_dir()
+    session_dest = session_dir / dest.name
+    shutil.copy2(dest, session_dest)
+    session.pdf_path = session_dest
+    return {
+        "success": True,
+        "base": base,
+        "pdf_name": dest.name,
+        "path": str(dest),
+        "chapters": list_chapter_pdfs(),
+    }
+
+
+@app.get("/api/ocr/pdf-info")
+def ocr_pdf_info():
+    if not session.pdf_path or not session.pdf_path.exists():
+        raise HTTPException(status_code=400, detail="יש להעלות PDF תחילה")
+    try:
+        pages = pdf_page_count(session.pdf_path)
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"לא ניתן לקרוא את ה־PDF: {e}",
+        ) from e
+    end = min(MAX_PAGES_PER_RUN, pages)
+    return {
+        "pdf_name": session.pdf_path.name,
+        "page_count": pages,
+        "default_page_start": 1,
+        "default_page_end": end,
+        "max_pages": MAX_PAGES_PER_RUN,
+        "estimated_cost_note": "העלות הסופית תלויה במספר הפסקאות שיזוהו",
+    }
+
+
+@app.post("/api/ocr/estimate")
+def ocr_estimate(req: OcrStartRequest):
+    """אומדן לפני הרצה — לפי מספר עמודים (חילוץ + אימות לכל עמוד)."""
+    pages = max(0, req.page_end - req.page_start + 1)
+    return {
+        "page_start": req.page_start,
+        "page_end": req.page_end,
+        "pages": pages,
+        "estimated_cost_usd": round(estimate_cost_pages(pages), 2),
+        "time_note": "הפעולה עשויה להימשך מספר דקות",
+    }
+
+
+@app.post("/api/ocr/start")
+def ocr_start(req: OcrStartRequest):
+    if not session.pdf_path or not session.pdf_path.exists():
+        raise HTTPException(status_code=400, detail="יש להעלות PDF תחילה")
+    if req.page_end - req.page_start + 1 > MAX_PAGES_PER_RUN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"מקסימום {MAX_PAGES_PER_RUN} עמודים לריצה",
+        )
+    proj = current_project()
+    output_dir = Path(proj["folders"]["word"]) if proj else default_save_dir()
+    output_base = resolve_output_base(
+        req.chapter_title, Path(session.pdf_path.name).stem
+    )
+    try:
+        job = ocr_manager.create_job(
+            session.pdf_path,
+            session.pdf_path.name,
+            req.page_start,
+            req.page_end,
+            output_base=output_base,
+            output_dir=output_dir,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {"success": True, "job": job}
+
+
+@app.post("/api/ocr/resume")
+def ocr_resume(req: OcrResumeRequest):
+    try:
+        job = ocr_manager.resume_job(req.job_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {"success": True, "job": job}
+
+
+@app.get("/api/ocr/status/{job_id}")
+def ocr_status(job_id: str):
+    try:
+        return ocr_manager.get_status(job_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@app.get("/api/ocr/download/{job_id}")
+def ocr_download(job_id: str):
+    try:
+        path = ocr_manager.output_path(job_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return FileResponse(
+        path=str(path),
+        filename=path.name,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+
+def _session_docx_text() -> str:
+    assert session.docx_handler
+    return "\n".join(
+        p.text for p in session.docx_handler.get_paragraphs() if p.text.strip()
+    )
+
+
+def _run_source_extraction(
+    text: str, chapter_title: str | None, fallback_stem: str
+) -> dict:
+    try:
+        result = extract_sources(text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+    rows = result["rows"]
+    proj = current_project()
+    base = resolve_output_base(chapter_title, fallback_stem)
+
+    # אם כבר קיים קובץ לפרק (גם אם רווחים≠קווים תחתונים) —
+    # שמור בשם הזהה לקובץ הקיים, כדי שטעינה מקושרת תמצא אותו.
+    related = find_related(base)
+    for key in ("excel", "word", "pdf"):
+        existing = related.get(key)
+        if existing:
+            base = Path(existing).stem
+            break
+
+    if proj:
+        excel_dir = Path(proj["folders"]["excel"])
+        excel_dir.mkdir(parents=True, exist_ok=True)
+        excel_path = excel_dir / f"{base}.xlsx"
+    else:
+        excel_dir = default_save_dir()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        excel_path = excel_dir / f"{base}_מקורות_{stamp}.xlsx"
+
+    if rows:
+        write_sources_xlsx(rows, excel_path)
+        try:
+            quotes = load_quotes(excel_path)
+        except Exception:
+            quotes = []
+        session.quotes_path = excel_path
+        session.quotes = quotes
+        summary = _quotes_summary(quotes)
+    else:
+        summary = {
+            "quote_count": 0,
+            "ready_count": 0,
+            "invalid_count": 0,
+            "quotes": [],
+        }
+
+    return {
+        "success": True,
+        "count": result["count"],
+        "cost_usd": result["cost_usd"],
+        "input_tokens": result["input_tokens"],
+        "output_tokens": result["output_tokens"],
+        "truncated": result.get("truncated", False),
+        "saved_in_project": bool(proj),
+        "excel_name": excel_path.name if rows else "",
+        "excel_path": str(excel_path) if rows else "",
+        "quotes_name": excel_path.name if rows else "",
+        **summary,
+    }
+
+
+@app.post("/api/sources/from-session")
+def sources_from_session(req: SourcesExtractRequest):
+    """הוצאת מקורות מקובץ ה-Word הפתוח בסשן ל-Excel."""
+    _require_docx()
+    text = _session_docx_text()
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="המסמך ריק — אין טקסט להפקת מקורות")
+    fallback = Path(session.docx_path.name).stem if session.docx_path else "מקורות"
+    return _run_source_extraction(text, req.chapter_title, fallback)
+
+
+@app.post("/api/sources/from-word")
+async def sources_from_word(
+    docx: UploadFile = File(...),
+    chapter_title: str | None = Form(None),
+):
+    """הוצאת מקורות מקובץ Word שהועלה (בלי לטעון אותו למסך העריכה)."""
+    session_dir = _session_dir()
+    filename = docx.filename or "document.docx"
+    tmp_path = session_dir / f"_sources_src_{filename}"
+    with open(tmp_path, "wb") as f:
+        shutil.copyfileobj(docx.file, f)
+
+    try:
+        handler = DocxHandler(tmp_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Word: {e}") from e
+
+    text = "\n".join(p.text for p in handler.get_paragraphs() if p.text.strip())
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="המסמך ריק — אין טקסט להפקת מקורות")
+    return _run_source_extraction(text, chapter_title, Path(filename).stem)
+
+
+@app.get("/api/sources/download")
+def sources_download():
+    if not session.quotes_path or not Path(session.quotes_path).exists():
+        raise HTTPException(status_code=404, detail="אין קובץ מקורות זמין להורדה")
+    path = Path(session.quotes_path)
+    return FileResponse(
+        path=str(path),
+        filename=path.name,
+        media_type=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+    )
+
+
+@app.get("/api/tts/status")
+def tts_status():
+    ok = tts_configured()
+    return {
+        "configured": ok,
+        "model": tts_model() if ok else None,
+        "voice": tts_voice() if ok else None,
+        "message": (
+            None
+            if ok
+            else "חסר OPENAI_API_KEY ב־.env — צרי מפתח ב־platform.openai.com"
+        ),
+    }
+
+
+@app.post("/api/tts")
+def tts_speak(req: TtsSpeakRequest):
+    if not tts_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="חסר OPENAI_API_KEY ב־.env — צרי מפתח ב־platform.openai.com",
+        )
+    try:
+        audio = synthesize_mp3(req.text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=502, detail=f"שגיאת OpenAI TTS: {e}"
+        ) from e
+    return Response(content=audio, media_type="audio/mpeg")
+
+
 @app.get("/")
 def index():
     return FileResponse(FRONTEND_DIR / "index.html")
@@ -477,3 +996,7 @@ def compare_page():
 
 
 app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+_ASSETS_DIR = ROOT / "assest"
+if _ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="assets")

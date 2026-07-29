@@ -25,7 +25,7 @@ def apply_replacement_rules(vocalized_text: str) -> str:
 
 
 def format_quoted_verse(text: str) -> str:
-    """מעטף פסוק בגרשיים — סגירה לפני הנקודה והמקור."""
+    """מעטף פסוק בגרשיים."""
     text = text.strip()
     while len(text) >= 2 and text[0] in QUOTE_CHARS and text[-1] in QUOTE_CHARS:
         text = text[1:-1].strip()
@@ -42,10 +42,20 @@ class ReplacementBuildError(ValueError):
     """לא ניתן לבנות טקסט החלפה תקין."""
 
 
+NIQQUD_RE = re.compile(r"[\u0591-\u05C7]")
+
+
+def strip_niqqud(text: str) -> str:
+    """מסיר ניקוד וטעמי מקרא מטקסט עברי."""
+    return NIQQUD_RE.sub("", text)
+
+
 def build_replacement_text(
     vocalized_text: str,
     source: str,
     plain_text: str = "",
+    *,
+    use_niqqud: bool = True,
 ) -> str:
     vocalized_text, source = split_embedded_ref(vocalized_text, source)
     verse, ref = pick_verse_and_ref(vocalized_text, source)
@@ -78,8 +88,10 @@ def build_replacement_text(
         )
 
     processed = apply_replacement_rules(verse)
+    if not use_niqqud:
+        processed = strip_niqqud(processed)
     quoted = format_quoted_verse(processed)
     ref = ref.strip()
     if ref and ref != processed:
-        return f"{quoted}. ({ref})"
+        return f"{quoted} ({ref})."
     return quoted

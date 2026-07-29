@@ -4,15 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>חידוש ספרות קודש</title>
+  <link rel="icon" type="image/jpeg" href="/assets/LOGO.jpg" />
+  <link rel="apple-touch-icon" href="/assets/LOGO.jpg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@400;500;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=26" />
+  <link rel="stylesheet" href="/static/styles.css?v=45" />
 </head>
 <body>
   <header class="top-bar">
     <h1>חידוש ספרות קודש</h1>
-    <div class="file-controls">
+    <nav class="screen-nav" aria-label="ניווט מסכים">
+      <button type="button" class="screen-nav-btn" id="nav-prep-btn" data-screen="prep">הכנת קבצים</button>
+      <button type="button" class="screen-nav-btn" id="nav-edit-btn" data-screen="edit">עריכה</button>
+    </nav>
+    <div class="file-controls" id="edit-file-controls">
       <button type="button" class="file-btn" id="docx-pick-btn">קובץ Word</button>
       <input type="file" id="docx-input" accept=".docx" hidden />
 
@@ -29,26 +35,111 @@
       <button id="save-btn" class="btn btn-gold save-btn-top" disabled>שמור מסמך</button>
       <button id="download-btn" class="btn btn-secondary" disabled>הורד Word</button>
       <button id="undo-btn" class="btn btn-secondary" disabled title="Ctrl+Z">בטל (Ctrl+Z)</button>
+      <button type="button" id="tts-play-btn" class="btn btn-gold" disabled title="הקראת הטקסט מהסמן (או מתחילת המסמך)">הקרא</button>
+      <button type="button" id="tts-stop-btn" class="btn btn-secondary" disabled title="עצירת הקראה">עצור</button>
     </div>
-    <div id="status-bar" class="status-bar">בחרי Word, Excel ו/או PDF — כל קובץ נטען בנפרד · X סוגר חלון</div>
+    <div id="status-bar" class="status-bar">בחרי מסך: הכנת קבצים או עריכה</div>
   </header>
 
-  <main class="workspace" id="workspace">
+  <!-- מסך הכנת קבצים -->
+  <main class="prep-screen hidden" id="screen-prep">
+    <div class="prep-projectbar">
+      <div class="prep-projectbar-main">
+        <span class="prep-projectbar-label">פרויקט:</span>
+        <select id="project-existing-select" class="prep-select">
+          <option value="">— פתחי פרויקט קיים —</option>
+        </select>
+        <button type="button" class="btn btn-secondary btn-sm" id="project-browse-btn">עיון בתיקיות…</button>
+        <span class="prep-projectbar-sep">או</span>
+        <input type="text" id="project-book-name" class="prep-text-input" placeholder="שם ספר חדש" />
+        <button type="button" class="btn btn-gold btn-sm" id="project-create-btn">צרי חדש</button>
+      </div>
+      <p id="project-status" class="prep-projectbar-status">אין פרויקט פתוח</p>
+    </div>
+
+    <div id="ocr-notice" class="prep-notice hidden" role="status"></div>
+
+    <ol class="prep-steps">
+      <li class="step-row">
+        <div class="step-line">
+          <span class="step-num">1</span>
+          <span class="step-name">שבירת ספר לפרקים</span>
+          <span class="step-action">
+            <button type="button" class="btn btn-secondary btn-sm" id="split-book-btn" title="הלוגיקה תחובר מהמימוש הקיים שלך">העלה ושבור</button>
+          </span>
+        </div>
+      </li>
+
+      <li class="step-row">
+        <div class="step-line">
+          <span class="step-num">2</span>
+          <span class="step-name">המרת PDF ל־Word</span>
+          <span class="step-action">
+            <button type="button" class="btn btn-gold btn-sm" id="pick-chapter-pdf-btn">בחר PDF</button>
+            <input type="file" id="prep-pdf-input" accept="application/pdf,.pdf" hidden />
+          </span>
+        </div>
+        <div id="ocr-details" class="ocr-details hidden">
+          <div class="step-subline">
+            <span id="prep-pdf-name" class="prep-meta">לא נבחר קובץ</span>
+            <input type="text" id="ocr-chapter-title" class="prep-text-input" placeholder="כותרת פרק (אופציונלי)" />
+          </div>
+          <div class="step-subline prep-range">
+            <label>מ<input type="number" id="ocr-page-start" min="1" value="1" /></label>
+            <label>עד<input type="number" id="ocr-page-end" min="1" value="12" /></label>
+            <span id="ocr-page-info" class="prep-meta"></span>
+            <button type="button" class="btn btn-gold btn-sm" id="ocr-start-btn" disabled>צור Word</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="ocr-resume-btn" disabled>המשך</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="ocr-download-btn" disabled>הורד</button>
+          </div>
+          <div id="ocr-progress" class="ocr-progress hidden" aria-live="polite">
+            <div class="ocr-progress-bar"><div id="ocr-progress-fill" class="ocr-progress-fill"></div></div>
+            <p id="ocr-progress-text" class="prep-meta"></p>
+          </div>
+          <div id="ocr-result" class="prep-result hidden" role="status"></div>
+        </div>
+      </li>
+
+      <li class="step-row">
+        <div class="step-line">
+          <span class="step-num">3</span>
+          <span class="step-name">הוצאת מקורות ל־Excel</span>
+          <span class="step-action">
+            <button type="button" class="btn btn-secondary btn-sm" id="sources-existing-btn" disabled title="הפקת מקורות מהקובץ הפתוח">מהקיים</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sources-upload-word-btn" disabled title="בחירת Word אחר להפקת מקורות">מ־Word</button>
+          </span>
+        </div>
+        <div id="sources-result" class="prep-result hidden" role="status" aria-live="polite"></div>
+      </li>
+
+      <li class="step-row">
+        <div class="step-line">
+          <span class="step-num">4</span>
+          <span class="step-name">מעבר לעריכה</span>
+          <span class="step-action">
+            <select id="chapter-select" class="prep-select" title="בחירת פרק תטען PDF+Word+Excel התואמים">
+              <option value="">— פרק —</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="load-chapter-btn" disabled>טען</button>
+            <button type="button" class="btn btn-gold btn-sm" id="prep-go-edit-btn">פתח עריכה</button>
+          </span>
+        </div>
+      </li>
+    </ol>
+  </main>
+
+  <!-- מסך עריכה -->
+  <main class="workspace" id="screen-edit">
     <div id="workspace-empty" class="workspace-empty hidden">
       <p>כל החלונות סגורים. בחרי קובץ מהסרגל למעלה כדי לפתוח את החלון המתאים.</p>
     </div>
 
     <section class="panel panel-doc" id="doc-panel" data-panel="doc">
       <h2 class="panel-title">
-        <span class="panel-title-text">המסמך <span class="panel-subtitle">— עריכה ישירה · העבירי עכבר לגלילת PDF</span></span>
+        <span class="panel-title-text">המסמך <span class="panel-subtitle">— עריכה ישירה · יישור PDF ידני (גרירה / «יישר לסמן»)</span></span>
         <button type="button" class="panel-close-btn" data-close-panel="doc" title="סגרי חלון המסמך" aria-label="סגרי חלון המסמך">×</button>
       </h2>
       <div class="doc-wrapper">
-        <div id="proposal-banner" class="proposal-banner hidden" aria-live="polite">
-          <div class="proposal-banner-label">מוצע להחלפה במסמך:</div>
-          <div id="proposal-text" class="proposal-banner-text"></div>
-          <div class="proposal-banner-hint">אפשר לסמן ידנית קטע אחר במסמך ואז ללחוץ «החלף»</div>
-        </div>
         <div id="doc-content" class="doc-content">
           <p class="placeholder">בחרי קובץ Word למעלה (נטען מיד, גם בלי Excel)</p>
         </div>
@@ -63,6 +154,9 @@
         <button type="button" class="panel-close-btn" data-close-panel="pdf" title="סגרי חלון PDF" aria-label="סגרי חלון PDF">×</button>
       </h2>
       <div class="pdf-toolbar">
+        <button type="button" class="btn btn-secondary btn-sm" id="pdf-align-caret-btn" disabled title="גולל את ה-PDF לפי מיקום הסמן ב-Word (פעם אחת, בלי מעקב רציף)">
+          יישר לסמן
+        </button>
         <button type="button" class="btn btn-secondary btn-sm" id="pdf-reset-align-btn" disabled title="מאפס את ההזזה הידנית של מסגרת הסימון">
           איפוס יישור
         </button>
@@ -83,7 +177,13 @@
         <span class="panel-title-text">טבלת ציטוטים</span>
         <button type="button" class="panel-close-btn" data-close-panel="quotes" title="סגרי חלון ציטוטים" aria-label="סגרי חלון ציטוטים">×</button>
       </h2>
-      <input type="search" id="search-input" class="search-input" placeholder="חיפוש בטבלה..." disabled />
+      <div class="quotes-toolbar">
+        <input type="search" id="search-input" class="search-input" placeholder="חיפוש בטבלה..." disabled />
+        <label class="niqqud-toggle" title="כשמופעל — הטקסט המוחלף יכלול ניקוד. כשכבוי — ללא ניקוד">
+          <input type="checkbox" id="niqqud-toggle" checked />
+          <span>ניקוד</span>
+        </label>
+      </div>
       <div id="quotes-list" class="quotes-list">
         <p class="placeholder">בחרי קובץ ציטוטים Excel למעלה (נטען בנפרד מ־Word)</p>
       </div>
@@ -96,6 +196,6 @@
   </footer>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/app.js?v=66"></script>
 </body>
 </html>

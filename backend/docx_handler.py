@@ -265,10 +265,11 @@ class DocxHandler:
         paragraph_index: int | None = None,
         start: int | None = None,
         end: int | None = None,
+        use_niqqud: bool = True,
     ) -> dict:
         try:
             replacement = build_replacement_text(
-                vocalized_text, source, plain_text
+                vocalized_text, source, plain_text, use_niqqud=use_niqqud,
             )
         except ReplacementBuildError as exc:
             return {"success": False, "error": str(exc)}
@@ -500,6 +501,19 @@ class DocxHandler:
 
         if info.source == "paragraph" and info.ref_index is not None:
             para = self.document.paragraphs[info.ref_index]
+            # שמירת מצב לפני העריכה כדי לאפשר Ctrl+Z על עריכה ידנית
+            self.undo_stack.append(
+                UndoEntry(
+                    quote_id=-1,
+                    source="paragraph",
+                    ref_index=info.ref_index,
+                    table_index=None,
+                    row_index=None,
+                    cell_index=None,
+                    original_text=para.text,
+                    paragraph_body=self._snapshot_paragraph_body(para),
+                )
+            )
             self._set_paragraph_text(para, normalized)
         elif (
             info.source == "table"
@@ -582,6 +596,8 @@ class DocxHandler:
             if parent is not None:
                 parent.remove(el)
 
+        # שינוי מבני משנה את אינדקסי הפסקאות — מבטלים היסטוריית ביטול קודמת
+        self.undo_stack.clear()
         self._invalidate_cache()
         self.dirty = True
         paragraphs = self.get_paragraphs()
@@ -654,6 +670,8 @@ class DocxHandler:
             return {"success": False, "error": "יצירת פסקה חדשה נכשלה"}
 
         self._set_paragraph_text(new_para, right, note_refs=notes_right)
+        # שינוי מבני משנה את אינדקסי הפסקאות — מבטלים היסטוריית ביטול קודמת
+        self.undo_stack.clear()
         self._invalidate_cache()
         self.dirty = True
         paragraphs = self.get_paragraphs()
