@@ -702,14 +702,33 @@ class DocxHandler:
             for cell, _ in parts[1:]:
                 self._set_cell_text(cell, "")
 
-    def save(self) -> dict:
-        if not self.dirty:
-            return {"success": True, "saved": False, "message": "אין שינויים לשמירה"}
+    def persist_to_disk(self) -> bool:
+        """שומר את המצב הנוכחי לקובץ בתיקיית הסשן — בלי לאפס dirty ובלי טעינה מחדש.
 
+        מטרה: עמידות מפני אתחול שרת. אחרי כל החלפה/עריכה הקובץ בדיסק מעודכן,
+        כך שאם התהליך נטען מחדש (למשל --reload) העבודה לא הולכת לאיבוד.
+        """
+        try:
+            tmp_path = self.docx_path.with_suffix(".tmp.docx")
+            if tmp_path.exists():
+                tmp_path.unlink()
+            self.document.save(str(tmp_path))
+            tmp_path.replace(self.docx_path)
+            return True
+        except Exception:
+            return False
+
+    def save(self) -> dict:
+        # תמיד כותבים את המצב הנוכחי לדיסק (הקובץ בתיקיית הסשן),
+        # גם אם dirty=False — כדי שההורדה למשתמשת תשקף את כל העבודה.
         backup_path = self.docx_path.with_suffix(".backup.docx")
         if self.docx_path.exists() and not backup_path.exists():
-            shutil.copy2(self.docx_path, backup_path)
+            try:
+                shutil.copy2(self.docx_path, backup_path)
+            except OSError:
+                pass
 
+        was_dirty = self.dirty
         tmp_path = self.docx_path.with_suffix(".tmp.docx")
         if tmp_path.exists():
             tmp_path.unlink()
@@ -722,6 +741,7 @@ class DocxHandler:
         return {
             "success": True,
             "saved": True,
+            "changed": bool(was_dirty),
             "path": str(self.docx_path),
             "backup_path": str(backup_path) if backup_path.exists() else "",
             "docx_name": self.docx_path.name,

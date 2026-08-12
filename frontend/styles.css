@@ -195,6 +195,16 @@ body.prep-active {
   display: none;
 }
 
+/* מצבי שמירה אוטומטית — צבעים בהירים לקריאות על רקע הבורדו הכהה */
+.dirty-hint[data-tone="ok"] {
+  color: #9BE7AE;
+}
+
+.dirty-hint[data-tone="error"] {
+  color: #FFB8B2;
+  font-weight: 600;
+}
+
 .quote-row.locating {
   outline: 2px dashed var(--ochre);
   outline-offset: -2px;
@@ -712,7 +722,12 @@ body.prep-active {
 
 .quote-row.status-skipped {
   border-right: 4px solid var(--skipped);
-  opacity: 0.7;
+  /* סימון ויזואלי בלבד — לא חוסם פעולה; עדיין אפשר להחליף */
+  background: rgba(120, 120, 120, 0.06);
+}
+
+.quote-row.status-skipped .quote-plain {
+  color: var(--ink-muted);
 }
 
 .quote-plain {

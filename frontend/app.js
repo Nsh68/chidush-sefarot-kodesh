@@ -30,6 +30,7 @@ const state = {
   pendingSelection: null,
   syncEpoch: 0,
   lastReplacement: null,
+  lastChapterBase: "",
   pdfUrl: null,
   pdfName: "",
   pdfFile: null,
@@ -51,6 +52,14 @@ const state = {
   /** אחרי יישור ידני — לא לזוז עד שהסמן בטקסט זז ממילת העוגן */
   pdfSyncFrozen: true,
   pdfSyncIgnoreUntil: 0,
+  /** בזמן שמירה — לא לקפוץ עם Word/PDF/ציטוטים */
+  freezeViewScroll: false,
+  /** שמירה אוטומטית רציפה */
+  autosaveTimer: null,
+  autosaveInFlight: false,
+  autosavePending: false,
+  autosaveHintShown: false,
+  lastAutosaveAt: 0,
   scrollSyncLock: false,
   panels: {
     doc: true,
@@ -92,8 +101,16 @@ function setDirty(isDirty) {
   state.dirty = isDirty;
   saveBtn.disabled = !isDirty;
   saveBtnSticky.disabled = !isDirty;
-  dirtyHint.classList.toggle("hidden", !isDirty);
   downloadBtn.disabled = !state.loaded;
+  if (saveAsBtn) saveAsBtn.disabled = !state.loaded;
+  if (isDirty) {
+    dirtyHint.textContent = "יש שינויים שלא נשמרו";
+    dirtyHint.dataset.tone = "";
+    dirtyHint.classList.remove("hidden");
+    scheduleAutosave();
+  } else {
+    dirtyHint.classList.add("hidden");
+  }
 }
 
 const $ = (sel) => document.querySelector(sel);
@@ -152,10 +169,12 @@ const quotesPanel = $("#quotes-panel");
 const pdfDivider = $("#pdf-divider");
 const quotesDivider = $("#quotes-divider");
 const undoBtn = $("#undo-btn");
+const newWorkspaceBtn = $("#new-workspace-btn");
 const ttsPlayBtn = $("#tts-play-btn");
 const ttsStopBtn = $("#tts-stop-btn");
 const saveBtn = $("#save-btn");
 const saveBtnSticky = $("#save-btn-sticky");
+const saveAsBtn = $("#save-as-btn");
 const dirtyHint = $("#dirty-hint");
 const downloadBtn = $("#download-btn");
 const statusBar = $("#status-bar");
@@ -193,6 +212,10 @@ function setActiveScreen(screen, options = {}) {
   }
   if (next === "prep" && options.refreshOcr !== false) {
     refreshProjectAndOcr();
+  }
+  // מעבר לעריכה: השלמת PDF/Word/Excel עם אותו שם־בסיס
+  if (next === "edit" && options.loadRelated !== false) {
+    ensureRelatedFilesForEdit({ silent: true }).catch(() => {});
   }
 }
 
@@ -240,8 +263,84 @@ function showError(msg) {
   showToast(msg, 0, { error: true, persistent: true });
 }
 
+const SESSION_STORAGE_KEY = "chidush_session_id";
+
+function createSessionId() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  return `s-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function forceNewSessionId() {
+  const id = createSessionId();
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, id);
+  } catch {
+    window.__chidushSessionId = id;
+  }
+  window.__chidushNewWorkspace = true;
+  return id;
+}
+
+function getSessionId() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("workspace") === "new") {
+      const id = forceNewSessionId();
+      params.delete("workspace");
+      const qs = params.toString();
+      const next = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash || ""}`;
+      window.history.replaceState({}, "", next);
+      return id;
+    }
+    let id = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!id) {
+      id = createSessionId();
+      sessionStorage.setItem(SESSION_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    if (!window.__chidushSessionId) {
+      window.__chidushSessionId = createSessionId();
+    }
+    return window.__chidushSessionId;
+  }
+}
+
+function rememberSessionFromResponse(res) {
+  const id =
+    res.headers.get("X-Session-Override") || res.headers.get("X-Session-Id");
+  if (!id) return;
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, id);
+  } catch {
+    window.__chidushSessionId = id;
+  }
+}
+
+function openNewWorkspaceWindow() {
+  const url = `${window.location.origin}${window.location.pathname}?workspace=new`;
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function sessionHeaders(extra = {}) {
+  return {
+    ...extra,
+    "X-Session-Id": getSessionId(),
+  };
+}
+
+async function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set("X-Session-Id", getSessionId());
+  const res = await fetch(`/api${path}`, { ...options, headers });
+  rememberSessionFromResponse(res);
+  return res;
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(`/api${path}`, options);
+  const res = await apiFetch(path, options);
   let data;
   try {
     data = await res.json();
@@ -258,6 +357,62 @@ async function api(path, options = {}) {
   return data;
 }
 
+/** אם השרת איבד את הסשן (למשל אחרי reload) — מעלה מחדש את הקבצים הפתוחים במסך. */
+async function ensureServerSession(options = {}) {
+  const force = options.force === true;
+  let st = null;
+  try {
+    st = await api("/status");
+  } catch {
+    st = null;
+  }
+
+  // השרת כבר מכיר את ה-Word (למשל אחרי שחזור מדיסק) — רק משלימים ציטוטים/PDF
+  if (st?.has_docx && !force) {
+    if (state.quotesLoaded && !st.has_quotes && state.quotesFile) {
+      await loadQuotesOnly();
+    }
+    if (state.pdfFile && !st.has_pdf) {
+      await uploadPdfToSession(state.pdfFile);
+    }
+    return st;
+  }
+
+  if (st?.has_docx && force && !state.docxFile) {
+    return st;
+  }
+
+  if (state.docxFile) {
+    const prevQuotes = state.quotesLoaded;
+    const prevPdf = state.pdfFile;
+    await loadDocxOnly();
+    if (prevQuotes && state.quotesFile) await loadQuotesOnly();
+    if (prevPdf) await uploadPdfToSession(prevPdf);
+    showToast("הסשן שוחזר — אפשר להמשיך לעבוד", 2500);
+    return api("/status");
+  }
+
+  if (st?.has_docx) return st;
+  throw new Error("יש לטעון קובץ Word תחילה");
+}
+
+async function apiWithSessionRetry(path, options = {}) {
+  try {
+    return await api(path, options);
+  } catch (e) {
+    const msg = String(e.message || e);
+    const needsWord = /יש לטעון קובץ Word/i.test(msg);
+    const needsQuotes = /יש לטעון קובץ ציטוטים/i.test(msg);
+    if (!needsWord && !needsQuotes) throw e;
+    if (!state.docxFile && !state.loaded && !state.quotesFile) throw e;
+    await ensureServerSession({ force: needsWord });
+    if (needsQuotes && state.quotesFile) {
+      await loadQuotesOnly();
+    }
+    return api(path, options);
+  }
+}
+
 function updateStatusBar() {
   const parts = [];
   if (state.loaded && state.docxName) {
@@ -271,7 +426,7 @@ function updateStatusBar() {
   }
   if (!parts.length) {
     statusBar.textContent =
-      "בחרי Word, Excel ו/או PDF — כל קובץ נטען בנפרד";
+      "בחרי Word, Excel ו/או PDF — כל קובץ נטען בנפרד. אפשר לפתוח כמה טאבים במקביל (כל טאב = סשן נפרד)";
     state.statusMessage = statusBar.textContent;
     return;
   }
@@ -293,6 +448,9 @@ async function loadDocxOnly() {
     state.selectedQuoteId = null;
     state.currentMatches = [];
     setPanelOpen("doc", true);
+    // Word לבד — חלון מסמך ברוחב מלא; PDF/ציטוטים ייפתחו כשייטענו
+    if (!state.pdfDoc) setPanelOpen("pdf", false);
+    if (!state.quotesLoaded) setPanelOpen("quotes", false);
     await renderDocument();
 
     undoBtn.disabled = false;
@@ -370,7 +528,7 @@ async function loadQuotesOnly() {
 docxInput.addEventListener("change", () => {
   state.docxFile = docxInput.files[0] || null;
   if (state.docxFile) {
-    state.docxFileHandle = null;
+    setDocxFileHandle(null);
     loadDocxOnly();
   }
 });
@@ -389,7 +547,9 @@ async function pickDocxFile() {
           },
         ],
       });
-      state.docxFileHandle = handle;
+      await setDocxFileHandle(handle);
+      // מבקשים הרשאת כתיבה כבר בפתיחה — כדי ששמירות הבאות יהיו שקטות
+      await ensureDocxWriteAccess(handle);
       state.docxFile = await handle.getFile();
       loadDocxOnly();
       return;
@@ -403,7 +563,7 @@ async function pickDocxFile() {
 docxPickBtn.addEventListener("click", pickDocxFile);
 
 async function downloadDocxBlob(filename) {
-  const res = await fetch("/api/download");
+  const res = await apiFetch("/download");
   if (!res.ok) throw new Error("שגיאה בהורדת הקובץ");
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -419,6 +579,255 @@ async function writeBlobToHandle(handle, blob) {
   await writable.write(blob);
   await writable.close();
 }
+
+const DOCX_HANDLE_DB = "chidushDocxHandles";
+const DOCX_HANDLE_STORE = "handles";
+const DOCX_HANDLE_KEY = "current";
+
+function openDocxHandleDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DOCX_HANDLE_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(DOCX_HANDLE_STORE)) {
+        db.createObjectStore(DOCX_HANDLE_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB"));
+  });
+}
+
+async function persistDocxFileHandle(handle) {
+  if (!handle || !window.indexedDB) return;
+  try {
+    const db = await openDocxHandleDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DOCX_HANDLE_STORE, "readwrite");
+      tx.objectStore(DOCX_HANDLE_STORE).put(handle, DOCX_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    /* דפדפן ללא תמיכה בהידית ב-IDB */
+  }
+}
+
+async function loadPersistedDocxFileHandle() {
+  if (!window.indexedDB) return null;
+  try {
+    const db = await openDocxHandleDb();
+    const handle = await new Promise((resolve, reject) => {
+      const tx = db.transaction(DOCX_HANDLE_STORE, "readonly");
+      const req = tx.objectStore(DOCX_HANDLE_STORE).get(DOCX_HANDLE_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return handle || null;
+  } catch {
+    return null;
+  }
+}
+
+async function clearPersistedDocxFileHandle() {
+  if (!window.indexedDB) return;
+  try {
+    const db = await openDocxHandleDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DOCX_HANDLE_STORE, "readwrite");
+      tx.objectStore(DOCX_HANDLE_STORE).delete(DOCX_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    /* ignore */
+  }
+}
+
+async function ensureDocxWriteAccess(handle) {
+  if (!handle) return false;
+  const opts = { mode: "readwrite" };
+  try {
+    if (typeof handle.queryPermission === "function") {
+      const q = await handle.queryPermission(opts);
+      if (q === "granted") return true;
+    }
+    if (typeof handle.requestPermission === "function") {
+      const r = await handle.requestPermission(opts);
+      return r === "granted";
+    }
+    // דפדפנים ישנים — ננסה לכתוב ונלמד מהשגיאה
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function setDocxFileHandle(handle) {
+  state.docxFileHandle = handle || null;
+  if (handle) {
+    await persistDocxFileHandle(handle);
+  } else {
+    await clearPersistedDocxFileHandle();
+  }
+}
+
+/** בודק שהידית מצביעה על אותו מסמך שפתוח עכשיו (מונע שמירה לקובץ שגוי). */
+function handleMatchesCurrentDoc(handle) {
+  if (!handle) return false;
+  const current = (state.docxName || state.docxFile?.name || "").trim();
+  if (!current) return true; // אין למה להשוות — לא חוסמים
+  return (handle.name || "").trim() === current;
+}
+
+/**
+ * שמירה לקובץ הידוע; מחזיר:
+ *  "ok"        — נכתב ואומת
+ *  "mismatch"  — הידית מצביעה על קובץ אחר (לא כתבנו)
+ *  "denied"    — אין הרשאת כתיבה
+ *  "failed"    — הכתיבה נכשלה/לא אומתה
+ */
+async function saveBlobToKnownDocx(blob) {
+  const handle = state.docxFileHandle;
+  if (!handle) return "failed";
+  if (!handleMatchesCurrentDoc(handle)) return "mismatch";
+
+  const allowed = await ensureDocxWriteAccess(handle);
+  if (!allowed) return "denied";
+
+  await writeBlobToHandle(handle, blob);
+
+  // אימות: קוראים את הקובץ מהדיסק ומשווים גודל — כדי לא לשקר "נשמר"
+  let written = null;
+  try {
+    written = await handle.getFile();
+  } catch {
+    written = null;
+  }
+  if (!written) return "failed";
+  if (blob.size > 0 && Math.abs(written.size - blob.size) > 2) {
+    return "failed";
+  }
+
+  state.docxFile = written;
+  await persistDocxFileHandle(handle);
+  return "ok";
+}
+
+/* ============ שמירה אוטומטית רציפה ============ */
+
+const AUTOSAVE_DEBOUNCE_MS = 1200;
+const AUTOSAVE_MIN_GAP_MS = 1500;
+
+function setSaveHint(text, tone = "") {
+  if (!dirtyHint) return;
+  dirtyHint.textContent = text;
+  dirtyHint.classList.remove("hidden");
+  dirtyHint.dataset.tone = tone;
+}
+
+function hideSaveHint() {
+  if (dirtyHint) dirtyHint.classList.add("hidden");
+}
+
+/** האם ניתן לכתוב אוטומטית לקובץ של המשתמשת (בלי לבקש הרשאה ברקע). */
+async function autosaveTargetReady() {
+  const handle = state.docxFileHandle;
+  if (!handle) return false;
+  if (!handleMatchesCurrentDoc(handle)) return false;
+  try {
+    if (typeof handle.queryPermission === "function") {
+      return (await handle.queryPermission({ mode: "readwrite" })) === "granted";
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function scheduleAutosave() {
+  if (!state.loaded) return;
+  if (state.autosaveInFlight) {
+    state.autosavePending = true;
+    return;
+  }
+  clearTimeout(state.autosaveTimer);
+  const since = Date.now() - (state.lastAutosaveAt || 0);
+  const wait = Math.max(AUTOSAVE_DEBOUNCE_MS, AUTOSAVE_MIN_GAP_MS - since);
+  state.autosaveTimer = setTimeout(() => {
+    runAutosave().catch(() => {});
+  }, wait);
+}
+
+async function runAutosave() {
+  if (!state.loaded || state.autosaveInFlight) return;
+  if (state.replacing) {
+    state.autosavePending = true;
+    return;
+  }
+
+  const ready = await autosaveTargetReady();
+  if (!ready) {
+    // העבודה מוגנת בשרת גם ללא ידית לקובץ — מודיעים פעם אחת בלבד
+    if (state.dirty && !state.autosaveHintShown) {
+      state.autosaveHintShown = true;
+      setSaveHint("שינויים נשמרים בשרת — לחצי «שמור מסמך» לעדכון קובץ ה-Word");
+    }
+    return;
+  }
+
+  state.autosaveInFlight = true;
+  const handle = state.docxFileHandle;
+  try {
+    await flushPendingEdits();
+    const res = await apiFetch("/download");
+    if (!res.ok) throw new Error("download failed");
+    const blob = await res.blob();
+    await writeBlobToHandle(handle, blob);
+    const written = await handle.getFile();
+    if (blob.size > 0 && Math.abs(written.size - blob.size) > 2) {
+      throw new Error("write not verified");
+    }
+    state.docxFile = written;
+    state.lastAutosaveAt = Date.now();
+    state.dirty = false;
+    saveBtn.disabled = true;
+    saveBtnSticky.disabled = true;
+    const t = new Date().toLocaleTimeString("he-IL", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    setSaveHint(`נשמר אוטומטית ${t}`, "ok");
+  } catch (e) {
+    console.warn("autosave failed", e);
+    setSaveHint("שמירה אוטומטית נכשלה — לחצי «שמור מסמך»", "error");
+  } finally {
+    state.autosaveInFlight = false;
+    state.lastAutosaveAt = Date.now();
+    if (state.autosavePending) {
+      state.autosavePending = false;
+      scheduleAutosave();
+    }
+  }
+}
+
+// גיבוי נוסף: שמירה תקופתית גם אם לא זוהה שינוי בממשק
+setInterval(() => {
+  if (state.loaded && state.dirty && !state.autosaveInFlight) {
+    runAutosave().catch(() => {});
+  }
+}, 15000);
+
+// יציאה מהדף בזמן שיש שינוי שלא נכתב לקובץ — אזהרה
+window.addEventListener("beforeunload", (e) => {
+  if (state.loaded && state.dirty) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
 
 quotesInput.addEventListener("change", () => {
   state.quotesFile = quotesInput.files[0] || null;
@@ -486,8 +895,13 @@ async function ensurePdfJs() {
   return pdfjsLib;
 }
 
-async function renderPdfPages(pdf) {
+async function renderPdfPages(pdf, options = {}) {
   if (!pdfPages) return;
+  const resetToTop = options.resetToTop === true;
+  const savedScroll = resetToTop ? 0 : pdfPages.scrollTop;
+  const savedAnchorY = state.pdfSyncAnchorContentY || 0;
+  const savedAnchorWord = state.pdfSyncAnchorWordIndex || 0;
+  const savedLastWord = state.pdfSyncLastWordIndex;
   const token = ++state.pdfRenderToken;
   pdfPages.innerHTML = "";
   state.pdfPageMetrics = [];
@@ -528,9 +942,15 @@ async function renderPdfPages(pdf) {
   ensurePdfSyncMarker();
   bindPdfSyncMarkerDrag();
   requestAnimationFrame(() => {
-    // בהתחלה: ראש המסמך מול ראש ה-PDF + שמירת עוגן
-    setPdfScrollToContentY(0);
-    capturePdfSyncAnchorAtWord(0);
+    if (resetToTop) {
+      setPdfScrollToContentY(0);
+      capturePdfSyncAnchorAtWord(0);
+    } else {
+      pdfPages.scrollTop = savedScroll;
+      state.pdfSyncAnchorContentY = savedAnchorY;
+      state.pdfSyncAnchorWordIndex = savedAnchorWord;
+      state.pdfSyncLastWordIndex = savedLastWord;
+    }
     showPdfSyncMarker();
   });
 }
@@ -550,7 +970,7 @@ async function loadPdfFromBlob(blob, name) {
   if (pdfClearBtn) pdfClearBtn.disabled = false;
   if (pdfResetAlignBtn) pdfResetAlignBtn.disabled = false;
   if (pdfAlignCaretBtn) pdfAlignCaretBtn.disabled = false;
-  await renderPdfPages(pdf);
+  await renderPdfPages(pdf, { resetToTop: true });
 }
 
 async function loadPdfFile(file) {
@@ -614,11 +1034,38 @@ function applyPanelVisibility() {
   }
 }
 
+function unloadQuotesFromMemory() {
+  /** משחרר מערך ציטוטים + DOM של הטבלה/חיפוש כשסוגרים את החלון. */
+  state.quotes = [];
+  state.quotesLoaded = false;
+  state.quotesFile = null;
+  state.quotesName = "";
+  state.selectedQuoteId = null;
+  state.currentMatches = [];
+  state.hoverQuoteId = null;
+  if (searchInput) {
+    searchInput.value = "";
+    searchInput.disabled = true;
+  }
+  if (quotesList) {
+    quotesList.innerHTML =
+      `<p class="placeholder">הציטוטים שוחררו מהזיכרון. בחרי שוב קובץ Excel בסרגל כדי לטעון מחדש.</p>`;
+  }
+  // מאפשר לבחור שוב את אותו קובץ (change לא נורה אם הערך זהה)
+  if (quotesInput) quotesInput.value = "";
+  updateStatusBar();
+}
+
 function setPanelOpen(panelKey, open) {
   if (!(panelKey in state.panels)) return;
   state.panels[panelKey] = !!open;
   if (panelKey === "quotes" && !open) {
     setProposalBanner("", false);
+    // סגירת טבלת ציטוטים = עריכת Word חופשית + שחרור זיכרון (מערך/חיפוש/DOM)
+    unloadQuotesFromMemory();
+    if (state.loaded) {
+      renderDocument().catch(() => {});
+    }
   }
   applyPanelVisibility();
 }
@@ -767,6 +1214,7 @@ function resetPdfSyncOffset() {
  */
 function syncPdfToWordCaret(options = {}) {
   if (!docContent || !pdfPages || !state.pdfDoc) return;
+  if (state.freezeViewScroll && !options.ignoreFreeze) return;
   if (state.pdfDragging && !options.ignoreFreeze) return;
   if (state.scrollSyncLock && !options.force && !options.ignoreFreeze) return;
 
@@ -1035,72 +1483,161 @@ if (navEditBtn) {
 }
 if (prepGoEditBtn) {
   prepGoEditBtn.addEventListener("click", async () => {
-    const base = chapterSelect?.value;
+    const base = chapterSelect?.value || resolveEditChapterBase();
     if (base) {
       try {
-        const result = await api("/project/load-chapter", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ base }),
-        });
-        await applyLoadedChapter(result);
+        await ensureRelatedFilesForEdit({ base, silent: false, preferAll: true });
       } catch (e) {
         showToast(e.message);
       }
     }
-    setActiveScreen("edit");
+    setActiveScreen("edit", { loadRelated: false });
   });
 }
 
-function tryLoadRelatedByBase(filename) {
-  if (!filename || !state.project) return;
-  const base = String(filename).replace(/\.[^.]+$/, "");
-  if (!base) return;
-  // טעינה שקטה של הקבצים החסרים בלבד
-  api("/project/load-chapter", {
+function chapterBaseFromName(filename) {
+  if (!filename) return "";
+  return String(filename).replace(/\.[^.]+$/, "").trim();
+}
+
+function normalizeBaseKey(name) {
+  return chapterBaseFromName(name)
+    .toLowerCase()
+    .replace(/[\s_]+/g, "_");
+}
+
+function resolveEditChapterBase() {
+  if (chapterSelect?.value) return String(chapterSelect.value).trim();
+  if (state.lastChapterBase) return String(state.lastChapterBase).trim();
+  for (const name of [state.docxName, state.quotesName, state.pdfName]) {
+    const base = chapterBaseFromName(name);
+    if (base) return base;
+  }
+  return "";
+}
+
+function chapterNeedsFullReplace(base) {
+  const wanted = normalizeBaseKey(base);
+  if (!wanted) return false;
+  const loadedBases = [state.docxName, state.quotesName, state.pdfName]
+    .map(chapterBaseFromName)
+    .filter(Boolean)
+    .map(normalizeBaseKey);
+  if (!loadedBases.length) return false;
+  return loadedBases.some((b) => b !== wanted);
+}
+
+function clearWordUi() {
+  state.loaded = false;
+  state.docxName = "";
+  state.paragraphs = [];
+  state.selectedQuoteId = null;
+  state.currentMatches = [];
+  setProposalBanner("", false);
+  if (typeof renderDocument === "function") {
+    renderDocument().catch(() => {});
+  }
+  if (undoBtn) undoBtn.disabled = true;
+  if (downloadBtn) downloadBtn.disabled = true;
+  setDirty(false);
+  updateSourcesButtons();
+  updateTtsButtons();
+}
+
+function clearQuotesUi() {
+  state.quotesLoaded = false;
+  state.quotesName = "";
+  state.quotes = [];
+  state.selectedQuoteId = null;
+  state.currentMatches = [];
+  if (typeof renderQuotes === "function") renderQuotes();
+  if (searchInput) searchInput.disabled = true;
+}
+
+async function ensureRelatedFilesForEdit(options = {}) {
+  const base = (options.base || resolveEditChapterBase() || "").trim();
+  if (!base) return false;
+
+  const result = await api("/project/load-chapter", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ base }),
-  })
-    .then(async (result) => {
-      const loaded = result.loaded || {};
-      // אל תדרוס קבצים שכבר נטענו ידנית באותו רגע — רק השלם חסרים
-      if (loaded.word && !state.loaded) {
-        await applyLoadedChapter({
-          loaded: { word: true, docx_name: loaded.docx_name },
-          word: result.word,
-        });
-      }
-      // אקסל: גם אם כבר יש טבלה פתוחה — טען אם זה קובץ אחר לאותו פרק/שם
-      let excelApplied = false;
-      if (
-        loaded.excel &&
-        (!state.quotesLoaded || state.quotesName !== loaded.quotes_name)
-      ) {
-        await applyLoadedChapter({
-          loaded: { excel: true, quotes_name: loaded.quotes_name },
-          quotes: result.quotes,
-        });
-        excelApplied = true;
-      }
-      if (loaded.pdf && !state.pdfDoc) {
-        await applyLoadedChapter({
-          loaded: { pdf: true, pdf_name: loaded.pdf_name },
-        });
-      }
-      const parts = [];
-      if (loaded.pdf) parts.push("PDF");
-      if (loaded.word) parts.push("Word");
-      if (loaded.excel) parts.push("Excel");
-      if (parts.length > 1) {
-        showToast(`נטענו גם קבצים מקושרים: ${parts.join(" + ")}`);
-      } else if (excelApplied) {
-        showToast(`נטען גם Excel: ${loaded.quotes_name || ""}`);
-      }
-    })
-    .catch(() => {
-      /* אין פרק תואם — לא לדווח */
-    });
+  });
+  const loaded = result.loaded || {};
+  // פרק אחר ממה שפתוח עכשיו → החלפה מלאה (לא להשאיר Word/PDF ישנים)
+  const preferAll =
+    options.preferAll === true || chapterNeedsFullReplace(base);
+  const patch = {
+    loaded: {},
+    word: result.word,
+    quotes: result.quotes,
+    clearMissing: preferAll,
+  };
+  let any = false;
+
+  if (loaded.word && result.word && (preferAll || !state.loaded)) {
+    patch.loaded.word = true;
+    patch.loaded.docx_name = loaded.docx_name;
+    any = true;
+  }
+  if (
+    loaded.excel &&
+    result.quotes &&
+    (preferAll ||
+      !state.quotesLoaded ||
+      normalizeBaseKey(state.quotesName) !== normalizeBaseKey(loaded.quotes_name || ""))
+  ) {
+    patch.loaded.excel = true;
+    patch.loaded.quotes_name = loaded.quotes_name;
+    any = true;
+  }
+  if (loaded.pdf && (preferAll || !state.pdfDoc)) {
+    patch.loaded.pdf = true;
+    patch.loaded.pdf_name = loaded.pdf_name;
+    any = true;
+  }
+
+  state.lastChapterBase = base;
+  if (chapterSelect) {
+    const opt = [...chapterSelect.options].find((o) => o.value === base);
+    if (opt) chapterSelect.value = base;
+  }
+
+  // גם אם אין מה להוסיף — בניתוק פרק ננקה ישנים
+  if (preferAll) {
+    patch.loaded.base = loaded.base || base;
+    if (!loaded.word) any = true;
+    if (!loaded.excel) any = true;
+    if (!loaded.pdf) any = true;
+  }
+
+  if (!any) return false;
+
+  await applyLoadedChapter(patch);
+  const parts = [];
+  if (patch.loaded.pdf) parts.push("PDF");
+  if (patch.loaded.word) parts.push("Word");
+  if (patch.loaded.excel) parts.push("Excel");
+  if (parts.length && !options.silent) {
+    showToast(`נטענו קבצים לפרק «${base}»: ${parts.join(" + ")}`);
+  } else if (preferAll && !options.silent) {
+    showToast(`הוחלף לפרק «${base}»`);
+  } else if (parts.length > 1 && options.silent) {
+    showToast(`הושלמו גם: ${parts.join(" + ")}`);
+  }
+  return true;
+}
+
+function tryLoadRelatedByBase(filename) {
+  const base = chapterBaseFromName(filename);
+  if (!base) return;
+  ensureRelatedFilesForEdit({
+    base,
+    silent: true,
+    preferAll: chapterNeedsFullReplace(base),
+  }).catch(() => {
+    /* אין פרק תואם — לא לדווח */
+  });
 }
 
 function stopOcrPolling() {
@@ -1385,10 +1922,15 @@ async function loadPrepPdfFile(file) {
 
 async function applyLoadedChapter(result) {
   const loaded = result.loaded || {};
+  const clearMissing = result.clearMissing === true;
+
   if (loaded.word && result.word) {
     state.loaded = true;
     state.docxName = loaded.docx_name || "";
     state.paragraphs = result.word.paragraphs || [];
+    state.selectedQuoteId = null;
+    state.currentMatches = [];
+    setProposalBanner("", false);
     setPanelOpen("doc", true);
     await renderDocument();
     undoBtn.disabled = false;
@@ -1396,7 +1938,10 @@ async function applyLoadedChapter(result) {
     setDirty(false);
     updateSourcesButtons();
     updateTtsButtons();
+  } else if (clearMissing) {
+    clearWordUi();
   }
+
   if (loaded.excel && result.quotes) {
     state.quotesLoaded = true;
     state.quotesName = loaded.quotes_name || "";
@@ -1404,11 +1949,14 @@ async function applyLoadedChapter(result) {
     setPanelOpen("quotes", true);
     renderQuotes();
     searchInput.disabled = false;
+  } else if (clearMissing) {
+    clearQuotesUi();
   }
+
   if (loaded.pdf) {
     state.pdfName = loaded.pdf_name || "";
     try {
-      const res = await fetch("/api/pdf");
+      const res = await apiFetch("/pdf");
       if (res.ok) {
         const blob = await res.blob();
         await loadPdfFromBlob(blob, state.pdfName);
@@ -1417,6 +1965,13 @@ async function applyLoadedChapter(result) {
     } catch {
       /* ignore */
     }
+  } else if (clearMissing) {
+    clearPdfViewer();
+    clearPdfFromSession().catch(() => {});
+  }
+
+  if (loaded.base || result.loaded?.base) {
+    state.lastChapterBase = loaded.base || result.loaded.base || state.lastChapterBase;
   }
   updateStatusBar();
 }
@@ -1465,29 +2020,44 @@ function applySourcesResult(data) {
   state.quotesName = data.quotes_name || "";
   state.quotes = data.quotes || [];
   state.selectedQuoteId = null;
+  state.lastChapterBase =
+    chapterBaseFromName(data.quotes_name || data.excel_name || "") ||
+    state.lastChapterBase ||
+    chapterBaseFromName(state.docxName) ||
+    chapterBaseFromName(state.pdfName);
   setPanelOpen("quotes", true);
   renderQuotes();
   if (searchInput) searchInput.disabled = false;
   updateStatusBar();
   refreshChapterList().catch(() => {});
+  // אחרי הוצאת מקורות — טען גם Word/PDF עם אותו שם
+  ensureRelatedFilesForEdit({
+    base: state.lastChapterBase,
+    silent: false,
+  }).catch(() => {});
 
   if (sourcesResult) {
+    const chunksNote =
+      data.chunks && data.chunks > 1
+        ? `<br/><em>הפרק פוצל אוטומטית ל־${escapeHtml(String(data.chunks))} חלקים ואוחד לקובץ אחד.</em>`
+        : "";
+    const truncNote = data.truncated
+      ? "<br/><em>שים לב: חלק מהתשובה עדיין סומן כחתוך — נשמרו המקורות ששוחזרו. אם חסרים מקורות, נסי שוב.</em>"
+      : "";
     sourcesResult.classList.remove("hidden");
     sourcesResult.innerHTML = `
       <strong>קובץ המקורות נוצר בהצלחה.</strong><br/>
       נמצאו <strong>${escapeHtml(String(data.count))}</strong> מקורות · עלות ~$${escapeHtml(String(cost))}<br/>
       נשמר ${escapeHtml(where)}:<br/>
       <code>${escapeHtml(pathLabel)}</code>
-      ${
-        data.truncated
-          ? "<br/><em>שים לב: ייתכן שהפלט נקטע (טקסט ארוך). מומלץ לפצל לפרקים.</em>"
-          : ""
-      }
+      ${chunksNote}${truncNote}
     `;
   }
 
   showToast(
-    `קובץ המקורות נוצר: ${data.count} מקורות · ${data.excel_name || ""}`,
+    data.chunks && data.chunks > 1
+      ? `קובץ מקורות: ${data.count} מקורות (מ־${data.chunks} חלקים שאוחדו)`
+      : `קובץ המקורות נוצר: ${data.count} מקורות · ${data.excel_name || ""}`,
     0,
     { persistent: true }
   );
@@ -1631,8 +2201,20 @@ if (projectBrowseBtn) {
 }
 
 if (chapterSelect) {
-  chapterSelect.addEventListener("change", () => {
+  chapterSelect.addEventListener("change", async () => {
     if (loadChapterBtn) loadChapterBtn.disabled = !chapterSelect.value;
+    const base = chapterSelect.value;
+    if (!base) return;
+    // בחירת פרק אחר → טעינה מלאה (לא להשאיר את הפרק הקודם)
+    try {
+      await ensureRelatedFilesForEdit({
+        base,
+        silent: false,
+        preferAll: true,
+      });
+    } catch (e) {
+      showToast(e.message);
+    }
   });
 }
 
@@ -1641,13 +2223,11 @@ if (loadChapterBtn) {
     const base = chapterSelect?.value;
     if (!base) return;
     try {
-      const result = await api("/project/load-chapter", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ base }),
+      await ensureRelatedFilesForEdit({
+        base,
+        silent: false,
+        preferAll: true,
       });
-      await applyLoadedChapter(result);
-      showToast(`נטען פרק: ${base}`);
     } catch (e) {
       showToast(e.message);
     }
@@ -1728,6 +2308,57 @@ if (ocrDownloadBtn) {
 // בפתיחה: אם יש נתיב אחרון ב־localStorage — מנסים לפתוח בשרת
 (async () => {
   try {
+    // שחזור מסמך/ציטוטים מהסשן בשרת אחרי רענון (אותו טאב)
+    try {
+      const st = await api("/status");
+      if (st.has_docx) {
+        const doc = await api("/document");
+        state.loaded = true;
+        state.docxName = st.docx_name || "";
+        state.paragraphs = doc.paragraphs || [];
+        undoBtn.disabled = false;
+        downloadBtn.disabled = false;
+        setDirty(!!st.dirty);
+        setPanelOpen("doc", true);
+        await renderDocument();
+      }
+      if (st.has_quotes) {
+        const q = await api("/quotes");
+        state.quotesLoaded = true;
+        state.quotesName = st.quotes_name || "";
+        state.quotes = q.quotes || [];
+        if (searchInput) searchInput.disabled = false;
+        setPanelOpen("quotes", true);
+        renderQuotes();
+      }
+      if (st.has_pdf) {
+        state.pdfName = st.pdf_name || "";
+        try {
+          const res = await apiFetch("/pdf");
+          if (res.ok) {
+            const blob = await res.blob();
+            await loadPdfFromBlob(blob, state.pdfName);
+            setPanelOpen("pdf", true);
+          }
+        } catch {
+          /* PDF אופציונלי */
+        }
+      }
+      if (st.has_docx || st.has_quotes || st.has_pdf) {
+        updateStatusBar();
+        updateSourcesButtons();
+        updateTtsButtons();
+      } else if (window.__chidushNewWorkspace) {
+        window.__chidushNewWorkspace = false;
+        showToast(
+          "חלון עבודה חדש מוכן. טעני כאן קבצים אחרים — בלי לדרוס את הטאב הראשון.",
+          5500
+        );
+      }
+    } catch {
+      /* ignore hydrate */
+    }
+
     let last = "";
     try {
       last = localStorage.getItem(PROJECT_PATH_STORAGE_KEY) || "";
@@ -1756,9 +2387,23 @@ if (ocrDownloadBtn) {
   }
 })();
 
+if (newWorkspaceBtn) {
+  newWorkspaceBtn.addEventListener("click", () => {
+    openNewWorkspaceWindow();
+  });
+}
+
 initScreenFromStorage();
 refreshProjectAndOcr();
 updateSourcesButtons();
+
+// שחזור ידית Word לשמירה אוטומטית (אחרי שמירה/פתיחה קודמת)
+(async () => {
+  if (state.docxFileHandle) return;
+  const handle = await loadPersistedDocxFileHandle();
+  if (!handle) return;
+  state.docxFileHandle = handle;
+})();
 
 window.addEventListener("resize", () => {
   if (!state.pdfDoc) return;
@@ -2179,7 +2824,7 @@ async function syncParagraphEdit(paraIndex, text, options = {}) {
 
   try {
     if (state.blockDomToServerSync || state.replacing) return;
-    const result = await api("/edit-paragraph", {
+    const result = await apiWithSessionRetry("/edit-paragraph", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paragraph_index: paraIndex, text }),
@@ -2445,6 +3090,16 @@ function bindDocumentEditors() {
     }
   });
 
+  docContent.addEventListener("click", (e) => {
+    const para = e.target.closest(".doc-paragraph[data-para]");
+    if (!para) return;
+    // גם אחרי סימון ציטוט — לחיצה מאפשרת עריכה חופשית בפסקה
+    if (para.getAttribute("contenteditable") === "false") {
+      para.contentEditable = "true";
+      para.focus();
+    }
+  });
+
   docContent.addEventListener("dblclick", (e) => {
     const para = e.target.closest(".doc-paragraph[data-para]");
     if (!para) return;
@@ -2526,8 +3181,9 @@ async function renderDocument(highlightMatches = []) {
         p.source === "table"
           ? ' title="שורת טבלה — הפרידי בין תאים עם  |  אם צריך"'
           : "";
-      // בזמן הצעת החלפה — contenteditable=false כדי שהסימון לא יימחק ע״י הדפדפן
-      const editable = matches.length ? "false" : "true";
+  // בזמן הצעת החלפה — contenteditable=false כדי שהסימון לא יימחק ע״י הדפדפן.
+  // בלי הצעה פעילה (Word לבד / בלי ציטוט נבחר) — תמיד ניתן לעריכה.
+  const editable = matches.length ? "false" : "true";
       return `<div class="doc-paragraph doc-editable${tableClass}${isHighlighted ? " highlighted" : ""}" data-para="${p.index}" data-source="${p.source || "paragraph"}" contenteditable="${editable}"${tableHint}>${text}</div>`;
     })
     .join("");
@@ -2621,6 +3277,9 @@ function statusLabelClass(status) {
 }
 
 function renderQuotes(filter = "") {
+  if (!state.quotesLoaded || !state.panels.quotes) {
+    return;
+  }
   const q = filter.trim().toLowerCase();
   const filtered = state.quotes.filter(
     (quote) =>
@@ -2641,8 +3300,12 @@ function renderQuotes(filter = "") {
   quotesList.innerHTML = filtered
     .map((quote) => {
       const isSelected = quote.id === state.selectedQuoteId;
-      const canAct = quote.status !== "הוחלף" && quote.status !== "דולג";
-      const canReplace = canAct && !quote.replace_error && quote.can_replace !== false;
+      const isDone = quote.status === "הוחלף";
+      const isSkipped = quote.status === "דולג";
+      // דולג — עדיין אפשר להתחרט ולהחליף מאוחר יותר
+      const canReplace =
+        !isDone && !quote.replace_error && quote.can_replace !== false;
+      const canSkip = !isDone && !isSkipped;
       const warning = quote.replace_error
         ? `<div class="quote-warning">${escapeHtml(quote.replace_error)}</div>`
         : "";
@@ -2651,6 +3314,11 @@ function renderQuotes(filter = "") {
       const vocalPreview =
         quote.vocalized_text && !quote.replace_error
           ? `<div class="quote-vocal" title="טקסט מנוקד שיוכנס בהחלפה">${escapeHtml(quote.vocalized_text)}</div>`
+          : "";
+      const replaceTitle = quote.replace_error
+        ? escapeHtml(quote.replace_error)
+        : isSkipped
+          ? "בוטל דילוג — מחליפים כרגיל"
           : "";
       return `
     <div class="quote-row ${statusClass(quote.status)}${isSelected ? " selected" : ""}${quote.replace_error ? " quote-row--invalid" : ""}${readyClass}"
@@ -2665,8 +3333,8 @@ function renderQuotes(filter = "") {
         </div>
       </div>
       <div class="quote-row-actions">
-        <button class="btn btn-gold btn-sm row-replace-btn" data-id="${quote.id}" ${!canReplace || state.replacing ? "disabled" : ""} title="${quote.replace_error ? escapeHtml(quote.replace_error) : ""}">החלף</button>
-        <button class="btn btn-secondary btn-sm row-skip-btn" data-id="${quote.id}" ${!canAct || state.replacing ? "disabled" : ""}>דלג</button>
+        <button class="btn btn-gold btn-sm row-replace-btn" data-id="${quote.id}" ${!canReplace || state.replacing ? "disabled" : ""} title="${replaceTitle}">החלף</button>
+        <button class="btn btn-secondary btn-sm row-skip-btn" data-id="${quote.id}" ${!canSkip || state.replacing ? "disabled" : ""} title="${isSkipped ? "כבר דולג — אפשר עדיין להחליף" : ""}">דלג</button>
       </div>
     </div>`;
     })
@@ -2710,6 +3378,26 @@ quotesList.addEventListener("mousedown", (e) => {
 
 searchInput.addEventListener("input", () => renderQuotes(searchInput.value));
 
+const HOVER_DELAY_MS = 280;
+
+function scheduleSelectQuote(quoteId) {
+  clearTimeout(state.hoverTimer);
+  state.hoverTimer = setTimeout(() => {
+    selectQuote(quoteId, false).catch(() => {});
+  }, HOVER_DELAY_MS);
+}
+
+quotesList.addEventListener("mousemove", (e) => {
+  if (state.replacing) return;
+  const row = e.target.closest(".quote-row");
+  if (!row) return;
+  const id = parseInt(row.dataset.id, 10);
+  if (!Number.isFinite(id)) return;
+  if (id === state.hoverQuoteId) return;
+  state.hoverQuoteId = id;
+  scheduleSelectQuote(id);
+});
+
 quotesList.addEventListener("mouseenter", () => {
   // יציאה ממצב עריכה במסמך כדי לא לחסום ריחוף על הטבלה
   state.manualEditActive = false;
@@ -2732,6 +3420,18 @@ async function selectQuote(quoteId, isClick = false, force = false) {
     return;
   }
 
+  if (!state.loaded || !state.paragraphs.length) {
+    state.selectedQuoteId = quoteId;
+    if (isClick || force) renderQuotes(searchInput.value);
+    updateSelectedRow(quoteId, "not-found");
+    setProposalBanner("", false);
+    if (isClick) {
+      showToast("אין קובץ Word פתוח לפרק הזה — טעני Word או פרק עם Word", 5000);
+    }
+    statusBar.textContent = "אין Word פתוח — לא ניתן לסמן במסמך";
+    return;
+  }
+
   const requestId = ++state.locateRequestId;
   state.selectedQuoteId = quoteId;
   state.lastReplacement = null;
@@ -2745,7 +3445,7 @@ async function selectQuote(quoteId, isClick = false, force = false) {
   statusBar.textContent = "מחפש במסמך את הקטע להחלפה...";
 
   try {
-    const loc = await api("/locate", {
+    const loc = await apiWithSessionRetry("/locate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ quote_id: quoteId }),
@@ -2930,7 +3630,7 @@ async function doReplace(quoteId) {
             )
           : 0);
 
-    const result = await api("/replace", {
+    const result = await apiWithSessionRetry("/replace", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -2980,7 +3680,7 @@ async function doUndo() {
   state.blockDomToServerSync = true;
   clearTimeout(state.editDebounceTimer);
   try {
-    const result = await api("/undo", { method: "POST" });
+    const result = await apiWithSessionRetry("/undo", { method: "POST" });
     if (result.success) {
       showToast("בוטל");
       setDirty(true);
@@ -3129,7 +3829,7 @@ function updateTtsButtons() {
   } else {
     ttsPlayBtn.textContent = "הקרא";
     ttsPlayBtn.title =
-      "הקראה מהסמן עד סוף הפסקה, או רק את הטקסט שסומן. עצירה: רווח / לחיצה / Esc";
+      "הקראה מהסמן והמשך לפיסקאות הבאות עד עצירה, או רק את הטקסט שסומן. עצירה: רווח / לחיצה / Esc";
   }
 }
 
@@ -3211,24 +3911,32 @@ function rememberTtsReadPlan() {
 function buildTtsQueueFromPlan(plan) {
   if (!plan) return [];
   if (plan.kind === "caret") {
-    const para = state.paragraphs.find(
-      (p) => Number(p.index) === Number(plan.paraIndex)
+    const startIdx = Number(plan.paraIndex);
+    if (!Number.isFinite(startIdx)) return [];
+    const ordered = [...state.paragraphs].sort(
+      (a, b) => Number(a.index) - Number(b.index)
     );
-    if (!para) return [];
-    const full = String(para.text || "")
-      .replace(/\r\n/g, "\n")
-      .replace(/\r/g, "\n");
-    const offset = Math.max(0, Math.min(plan.offset || 0, full.length));
-    const text = full.slice(offset);
-    if (!text.trim()) return [];
-    return [
-      {
-        paraIndex: plan.paraIndex,
+    const queue = [];
+    for (const para of ordered) {
+      const paraIndex = Number(para.index);
+      if (paraIndex < startIdx) continue;
+      const full = String(para.text || "")
+        .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n");
+      const offset =
+        paraIndex === startIdx
+          ? Math.max(0, Math.min(plan.offset || 0, full.length))
+          : 0;
+      const text = full.slice(offset);
+      if (!text.trim()) continue;
+      queue.push({
+        paraIndex,
         text,
         fromOffset: offset,
         endOffset: full.length,
-      },
-    ];
+      });
+    }
+    return queue;
   }
   return (plan.segments || []).map((s) => ({
     paraIndex: s.paraIndex,
@@ -3320,7 +4028,7 @@ async function resumeTts() {
 async function fetchTtsBlob(text) {
   const key = text.slice(0, 200) + "|" + text.length;
   if (state.ttsPrefetch[key]) return state.ttsPrefetch[key];
-  const res = await fetch("/api/tts", {
+  const res = await apiFetch("/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
@@ -3459,7 +4167,9 @@ async function startTts() {
   showToast(
     plan.kind === "selection"
       ? "מקריאה את הקטע שסומן"
-      : "מקריאה מהסמן עד סוף הפסקה",
+      : queue.length > 1
+        ? `מקריאה מהסמן והמשך ל־${queue.length} פסקאות (עד עצירה)`
+        : "מקריאה מהסמן עד סוף הפסקה",
     2200
   );
   await speakTtsQueueFrom(0);
@@ -3573,92 +4283,187 @@ document.addEventListener("keydown", (e) => {
 
 saveBtn.addEventListener("click", doSave);
 saveBtnSticky.addEventListener("click", doSave);
+if (saveAsBtn) saveAsBtn.addEventListener("click", doSaveAs);
 
-async function doSave() {
-  try {
-    const result = await api("/save", { method: "POST" });
-    if (!result.success) return;
+function capturePanelScrolls() {
+  return {
+    doc: docContent?.scrollTop ?? 0,
+    pdf: pdfPages?.scrollTop ?? 0,
+    quotes: quotesList?.scrollTop ?? 0,
+    pdfAnchorY: state.pdfSyncAnchorContentY || 0,
+    pdfAnchorWord: state.pdfSyncAnchorWordIndex || 0,
+    pdfLastWord: state.pdfSyncLastWordIndex,
+  };
+}
 
-    if (!result.saved) {
-      showToast(result.message || "אין שינויים");
-      return;
+function restorePanelScrolls(scrolls, options = {}) {
+  if (!scrolls) return;
+  const apply = () => {
+    if (docContent) docContent.scrollTop = scrolls.doc;
+    if (pdfPages) pdfPages.scrollTop = scrolls.pdf;
+    if (quotesList) quotesList.scrollTop = scrolls.quotes;
+    if (scrolls.pdfAnchorY != null) {
+      state.pdfSyncAnchorContentY = scrolls.pdfAnchorY;
     }
+    if (scrolls.pdfAnchorWord != null) {
+      state.pdfSyncAnchorWordIndex = scrolls.pdfAnchorWord;
+    }
+    if (scrolls.pdfLastWord !== undefined) {
+      state.pdfSyncLastWordIndex = scrolls.pdfLastWord;
+    }
+  };
+  apply();
+  requestAnimationFrame(apply);
+  if (options.stubborn) {
+    [40, 120, 250, 450, 700].forEach((ms) => setTimeout(apply, ms));
+  }
+}
 
-    const res = await fetch("/api/download");
+/** שמירה לקובץ חדש/אחר; זוכר את הקובץ להמשך. מחזיר true אם נשמר. */
+async function saveAsToNewFile(blob, filename, options = {}) {
+  if (!window.showSaveFilePicker) return false;
+  try {
+    const handle = await window.showSaveFilePicker({
+      suggestedName: filename || "document.docx",
+      types: [
+        {
+          description: "Word",
+          accept: {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+              [".docx"],
+          },
+        },
+      ],
+    });
+    await writeBlobToHandle(handle, blob);
+    let written = null;
+    try {
+      written = await handle.getFile();
+    } catch {
+      written = null;
+    }
+    if (!written || (blob.size > 0 && Math.abs(written.size - blob.size) > 2)) {
+      throw new Error("הכתיבה לקובץ לא אומתה");
+    }
+    await setDocxFileHandle(handle);
+    state.docxFile = written;
+    state.docxName = handle.name || state.docxName;
+    state.autosaveHintShown = false;
+    showToast(`נשמר: ${handle.name} — מכאן והלאה נשמר אוטומטית`, 4000);
+    setDirty(false);
+    setSaveHint("נשמר", "ok");
+    updateStatusBar();
+    return true;
+  } catch (e) {
+    if (e.name === "AbortError") {
+      if (!options.silentAbort) {
+        showToast("השמירה בוטלה — העבודה שמורה בשרת ולא תאבד", 4000);
+      }
+      return false;
+    }
+    console.warn("saveAs failed", e);
+    return false;
+  }
+}
+
+async function doSaveAs() {
+  try {
+    await flushPendingEdits();
+    await ensureServerSession();
+    await apiWithSessionRetry("/save", { method: "POST" });
+    const res = await apiFetch("/download");
     if (!res.ok) throw new Error("שגיאה בקבלת הקובץ לשמירה");
     const blob = await res.blob();
-    const filename = state.docxFile?.name || result.docx_name || "document.docx";
-
-    let savedOk = false;
-    if (state.docxFileHandle) {
-      try {
-        await writeBlobToHandle(state.docxFileHandle, blob);
-        showToast(`נשמר בקובץ המקורי: ${state.docxFileHandle.name}`);
-        setDirty(false);
-        savedOk = true;
-      } catch {
-        showToast("לא ניתן לכתוב לקובץ המקורי — מוריד עותק");
-      }
-    }
-
-    if (!savedOk && window.showSaveFilePicker) {
-      try {
-        const handle = await window.showSaveFilePicker({
-          suggestedName: filename,
-          types: [
-            {
-              description: "Word",
-              accept: {
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-                  [".docx"],
-              },
-            },
-          ],
-        });
-        await writeBlobToHandle(handle, blob);
-        state.docxFileHandle = handle;
-        showToast("המסמך נשמר בהצלחה");
-        setDirty(false);
-        savedOk = true;
-      } catch (e) {
-        if (e.name === "AbortError") {
-          showToast("השמירה בוטלה");
-          return;
-        }
-      }
-    }
-
-    if (!savedOk) {
-      await downloadDocxBlob(filename);
-      showToast("הקובץ הורד — שמרי אותו במקום המסמך המקורי");
-      setDirty(false);
-      savedOk = true;
-    }
-
-    // אחרי שמירה — נקה בחירות ישנות ומאתר מחדש את הציטוט הנוכחי כדי להמשיך
-    clearDocumentSelectionMemory();
-    state.blockDomToServerSync = false;
-    state.replacing = false;
-    const resumeId =
-      state.selectedQuoteId ??
-      findNextPendingQuote(-1)?.id ??
-      null;
-    if (resumeId != null) {
-      const q = state.quotes.find((x) => x.id === resumeId);
-      if (q && q.status === "ממתין") {
-        await selectQuote(resumeId, false, true);
-      } else {
-        const next = findNextPendingQuote(resumeId);
-        if (next) await selectQuote(next.id, false, true);
-      }
-    }
+    const filename = state.docxFile?.name || state.docxName || "document.docx";
+    await saveAsToNewFile(blob, filename);
   } catch (e) {
     showToast(e.message);
   }
 }
 
-downloadBtn.addEventListener("click", () => {
-  window.location.href = "/api/download";
+async function doSave() {
+  const scrolls = capturePanelScrolls();
+  state.freezeViewScroll = true;
+  try {
+    await flushPendingEdits();
+    await ensureServerSession();
+
+    const result = await apiWithSessionRetry("/save", { method: "POST" });
+    if (!result.success) return;
+
+    // השרת שומר תמיד עותק עבודה לדיסק. אם אין שום שינוי (לא בשרת ולא בלקוח) —
+    // אין מה לייצא. אחרת נמשיך לכתוב לקובץ של המשתמשת.
+    if (!result.changed && !state.dirty) {
+      showToast("אין שינויים לשמירה");
+      return;
+    }
+
+    let res = await apiFetch("/download");
+    if (!res.ok) {
+      await ensureServerSession({ force: true });
+      res = await apiFetch("/download");
+      if (!res.ok) throw new Error("שגיאה בקבלת הקובץ לשמירה");
+    }
+    const blob = await res.blob();
+    const filename = state.docxFile?.name || result.docx_name || "document.docx";
+
+    let savedOk = false;
+
+    // 1) יש קובץ ידוע — כותבים אליו ישירות, בלי שום שאלה
+    if (state.docxFileHandle) {
+      let status = "failed";
+      try {
+        status = await saveBlobToKnownDocx(blob);
+      } catch (e) {
+        console.warn("save to known handle failed", e);
+        status = "failed";
+      }
+
+      if (status === "ok") {
+        showToast(`נשמר: ${state.docxFileHandle.name}`);
+        setDirty(false);
+        setSaveHint("נשמר", "ok");
+        savedOk = true;
+      } else if (status === "mismatch") {
+        await setDocxFileHandle(null);
+        showToast("הקובץ הזכור אינו תואם למסמך הפתוח — בחרי היכן לשמור", 4000);
+      } else if (status === "denied") {
+        showToast("נדרשת הרשאת כתיבה לקובץ — אשרי בבקשה", 4000);
+      }
+    }
+
+    // 2) אין קובץ ידוע (או שנכשל) — פעם אחת בוחרים מיקום, ונזכור להמשך
+    if (!savedOk) {
+      savedOk = await saveAsToNewFile(blob, filename, { silentAbort: false });
+    }
+
+    if (!savedOk) {
+      await downloadDocxBlob(filename);
+      showToast("הקובץ הורד לתיקיית ההורדות — העבודה שמורה גם בשרת", 5000);
+      setDirty(false);
+    }
+
+    clearDocumentSelectionMemory();
+    state.blockDomToServerSync = false;
+    state.replacing = false;
+    state.loaded = true;
+    updateStatusBar();
+    updateTtsButtons();
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    state.freezeViewScroll = false;
+    // משחזרים Word + PDF + ציטוטים למיקום שלפני השמירה
+    restorePanelScrolls(scrolls, { stubborn: true });
+  }
+}
+
+downloadBtn.addEventListener("click", async () => {
+  try {
+    await downloadDocxBlob(state.docxFile?.name || state.docxName || "document.docx");
+  } catch (e) {
+    showToast(e.message);
+  }
 });
 
 function escapeHtml(str) {

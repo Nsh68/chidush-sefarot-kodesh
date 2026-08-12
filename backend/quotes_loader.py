@@ -53,7 +53,7 @@ class Quote:
             "source": self.source,
             "status": self.status,
             "replace_error": self.replace_error,
-            "can_replace": not self.replace_error and self.status not in ("הוחלף", "דולג"),
+            "can_replace": not self.replace_error and self.status != "הוחלף",
         }
 
 

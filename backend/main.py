@@ -3,10 +3,9 @@ from __future__ import annotations
 import shutil
 from datetime import datetime
 from pathlib import Path
-
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,6 +31,14 @@ from backend.project_store import (
     suggested_root,
 )
 from backend.quotes_loader import Quote, load_quotes
+from backend.session_manager import (
+    SESSION_HEADER,
+    SessionProxy,
+    SessionStore,
+    parse_session_id,
+    reset_current_session,
+    set_current_session,
+)
 from backend.source_extractor import extract_sources, write_sources_xlsx
 from backend.tts_engine import (
     synthesize_mp3,
@@ -52,27 +59,76 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[SESSION_HEADER],
 )
 
-
-class SessionState:
-    def __init__(self) -> None:
-        self.docx_path: Path | None = None
-        self.quotes_path: Path | None = None
-        self.pdf_path: Path | None = None
-        self.docx_handler: DocxHandler | None = None
-        self.quotes: list[Quote] = []
-
-    def reset(self) -> None:
-        self.docx_path = None
-        self.quotes_path = None
-        self.pdf_path = None
-        self.docx_handler = None
-        self.quotes = []
+session_store = SessionStore(DATA_DIR / "sessions")
+session = SessionProxy()
 
 
-session = SessionState()
+class SessionASGIMiddleware:
+    """ASGI טהור — משייך /api לסשן לפי X-Session-Id (בלי באגי BaseHTTPMiddleware)."""
 
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        if not path.startswith("/api"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers") or []
+        }
+        raw = headers.get(SESSION_HEADER.lower())
+        state = session_store.get_or_create(parse_session_id(raw))
+        token = set_current_session(state)
+
+        status_headers_holder: dict[str, list] = {"headers": None}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                # הסר כפילויות ישנות של הכותרת
+                raw_headers = [
+                    (k, v)
+                    for k, v in raw_headers
+                    if k.decode("latin-1").lower() != SESSION_HEADER.lower()
+                ]
+                override = None
+                # request.state לא זמין כאן בקלות — משתמשים תמיד ב-state.session_id
+                # (new_session מעדכן דרך כותרת בתשובה מהראוטר + כאן)
+                sid = state.session_id
+                for k, v in raw_headers:
+                    if k.decode("latin-1").lower() == "x-session-override":
+                        override = v.decode("latin-1")
+                if override:
+                    sid = override
+                    raw_headers = [
+                        (k, v)
+                        for k, v in raw_headers
+                        if k.decode("latin-1").lower() != "x-session-override"
+                    ]
+                raw_headers.append(
+                    (SESSION_HEADER.lower().encode("latin-1"), sid.encode("latin-1"))
+                )
+                message = {**message, "headers": raw_headers}
+                status_headers_holder["headers"] = raw_headers
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            reset_current_session(token)
+
+
+app.add_middleware(SessionASGIMiddleware)
 
 class LocateRequest(BaseModel):
     quote_id: int
@@ -165,10 +221,71 @@ def _require_session() -> None:
     _require_docx()
 
 
+HISTORY_DIR_NAME = "history"
+# מרווח מינימלי בין גיבויים מתוארכים
+HISTORY_INTERVAL_SECONDS = 180
+HISTORY_MAX_FILES = 60
+
+
+def _snapshot_history() -> None:
+    """גיבוי מתוארך של המסמך בתיקיית הסשן — כדי שתמיד אפשר לחזור אחורה."""
+    handler = session.docx_handler
+    docx_path = session.docx_path
+    if handler is None or docx_path is None or not docx_path.exists():
+        return
+
+    try:
+        history_dir = _session_dir() / HISTORY_DIR_NAME
+        history_dir.mkdir(parents=True, exist_ok=True)
+
+        existing = sorted(
+            history_dir.glob("*.docx"), key=lambda p: p.stat().st_mtime, reverse=True
+        )
+        now = datetime.now()
+        if existing:
+            age = now.timestamp() - existing[0].stat().st_mtime
+            if age < HISTORY_INTERVAL_SECONDS:
+                return
+
+        stamp = now.strftime("%Y%m%d_%H%M%S")
+        target = history_dir / f"{docx_path.stem}__{stamp}.docx"
+        shutil.copy2(docx_path, target)
+        # copy2 משמר את זמן הקובץ המקורי; לגיבוי דרוש זמן היצירה בפועל,
+        # אחרת אחרי הפסקה ארוכה עלולים להיווצר כמה גיבויים ברצף.
+        target.touch()
+
+        # שומרים רק את הגיבויים האחרונים
+        for old in existing[HISTORY_MAX_FILES - 1 :]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _autosave() -> None:
+    """שומר עותק עבודה לדיסק אחרי כל שינוי — עמידות מפני אתחול שרת."""
+    handler = session.docx_handler
+    if handler is None:
+        raise HTTPException(status_code=400, detail="יש לטעון קובץ Word תחילה")
+
+    # שומרים את הגרסה הקודמת לפני הדריסה, כדי שה-history יהיה שימושי לשחזור.
+    _snapshot_history()
+    try:
+        persisted = handler.persist_to_disk()
+    except Exception:
+        persisted = False
+    if not persisted:
+        # אסור להחזיר הצלחה על שינוי שנשאר רק בזיכרון.
+        raise HTTPException(
+            status_code=500,
+            detail="השינוי בוצע, אך שמירת החירום לדיסק נכשלה. אין לסגור את התוכנה; נסי לשמור שוב.",
+        )
+
+
 def _session_dir() -> Path:
-    path = DATA_DIR / "session"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return session_store.dir_for(session.session_id)
 
 
 def _quotes_summary(quotes: list[Quote]) -> dict:
@@ -381,6 +498,7 @@ def replace_quote(req: ReplaceRequest):
     )
     if result.get("success"):
         quote.status = "הוחלף"
+        _autosave()
     return result
 
 
@@ -401,6 +519,8 @@ def edit_paragraph(req: EditParagraphRequest):
     )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "שגיאה"))
+    if result.get("changed"):
+        _autosave()
     return result
 
 
@@ -415,6 +535,7 @@ def merge_paragraph(req: MergeParagraphRequest):
     )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "שגיאה"))
+    _autosave()
     return result
 
 
@@ -429,6 +550,7 @@ def split_paragraph(req: SplitParagraphRequest):
     )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "שגיאה"))
+    _autosave()
     return result
 
 
@@ -443,6 +565,7 @@ def undo_last():
             if q.id == quote_id:
                 q.status = "ממתין"
                 break
+        _autosave()
     return result
 
 
@@ -469,6 +592,8 @@ def download_document():
 @app.get("/api/status")
 def session_status():
     return {
+        "session_id": session.session_id,
+        "active_sessions": session_store.count(),
         "has_docx": bool(session.docx_handler),
         "has_quotes": bool(session.quotes),
         "dirty": bool(session.docx_handler and session.docx_handler.dirty),
@@ -476,6 +601,28 @@ def session_status():
         "quotes_name": session.quotes_path.name if session.quotes_path else "",
         "has_pdf": bool(session.pdf_path and session.pdf_path.exists()),
         "pdf_name": session.pdf_path.name if session.pdf_path else "",
+    }
+
+
+@app.post("/api/session/new")
+def new_session():
+    """יוצר סשן חדש במפורש (שימושי לפתיחת חלון עבודה נוסף)."""
+    state = session_store.get_or_create(None)
+    return JSONResponse(
+        {
+            "success": True,
+            "session_id": state.session_id,
+            "active_sessions": session_store.count(),
+        },
+        headers={"X-Session-Override": state.session_id},
+    )
+
+
+@app.get("/api/session")
+def get_session_info():
+    return {
+        "session_id": session.session_id,
+        "active_sessions": session_store.count(),
     }
 
 
@@ -639,7 +786,10 @@ def project_related(base: str):
 
 @app.post("/api/project/load-chapter")
 async def project_load_chapter(req: ProjectLoadChapterRequest):
-    """טוען לסשן PDF/Word/Excel עם אותו בסיס־שם אם קיימים."""
+    """טוען לסשן PDF/Word/Excel עם אותו בסיס־שם אם קיימים.
+
+    קבצים שלא נמצאו לפרק החדש — מנוקים מהסשן (לא משאירים פרק קודם).
+    """
     related = find_related(req.base)
     loaded = {"pdf": False, "word": False, "excel": False, "base": related["base"]}
 
@@ -651,6 +801,8 @@ async def project_load_chapter(req: ProjectLoadChapterRequest):
         session.pdf_path = dest
         loaded["pdf"] = True
         loaded["pdf_name"] = dest.name
+    else:
+        session.pdf_path = None
 
     word_payload = None
     if related.get("word"):
@@ -674,6 +826,9 @@ async def project_load_chapter(req: ProjectLoadChapterRequest):
                 for p in paragraphs
             ],
         }
+    else:
+        session.docx_path = None
+        session.docx_handler = None
 
     quotes_payload = None
     if related.get("excel"):
@@ -690,6 +845,9 @@ async def project_load_chapter(req: ProjectLoadChapterRequest):
         loaded["excel"] = True
         loaded["quotes_name"] = dest.name
         quotes_payload = _quotes_summary(quotes)
+    else:
+        session.quotes_path = None
+        session.quotes = []
 
     return {
         "success": True,
@@ -896,6 +1054,7 @@ def _run_source_extraction(
         "input_tokens": result["input_tokens"],
         "output_tokens": result["output_tokens"],
         "truncated": result.get("truncated", False),
+        "chunks": result.get("chunks", 1),
         "saved_in_project": bool(proj),
         "excel_name": excel_path.name if rows else "",
         "excel_path": str(excel_path) if rows else "",
